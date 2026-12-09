@@ -14,7 +14,7 @@ for p in PARTS:
     s, d = os.path.join(SRC, p), os.path.join(DST, p)
     if not os.path.exists(s): print('missing (skipped):', p); continue
     if os.path.isdir(s):
-        shutil.copytree(s, d, ignore=lambda dirpath, names: [x for x in names if x.endswith(SKIP) or x in ('gen', 'tests')])
+        shutil.copytree(s, d, ignore=lambda dirpath, names: [x for x in names if x.endswith(SKIP) or '.orig' in x or x in ('gen', 'tests')])
     else:
         os.makedirs(os.path.dirname(d), exist_ok=True); shutil.copy2(s, d)
 for r, ds, fs in os.walk(DST): n += len(fs)

@@ -32,6 +32,7 @@ def _run(job):
     os.environ['LIBCAPSTONE_PATH'] = os.path.join(fw, 'capstone.framework')   # tools/frameworkify.py put libcapstone.so there
     tools = os.path.join(fw, 'nxtools.dylib'); spvc = os.path.join(fw, 'nxspirv.dylib')
     dylibs = {'nx_extract': _entry(tools, 'nx_extract_run'), 'dmsh_xlate': _entry(tools, 'dmsh_xlate_run'), 'spirv-cross': _entry(spvc, 'nx_spirv_cross_run')}
+    os.environ['NXIOS_LAUNCHER_DEFAULTS'] = json.dumps(job.get('defaults') or {})   # nxios.pack: the game's launcher defaults (rotation, picture shape, LAN play)
     from nxios import ipa
     ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
     try: rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, [str(a) for a in job.get('args') or ()], bool(job.get('lang_fallback'))) or 0

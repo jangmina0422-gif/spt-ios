@@ -48,6 +48,10 @@ final class Model: ObservableObject {
     @Published var motion: Bool { didSet { s_motion = motion } }                  // --motion / --no-motion
     @Published var shaderFiles: Bool { didSet { s_shaderFiles = shaderFiles } }   // --shader-files
     @Published var cheats: Bool { didSet { s_cheats = cheats } }                  // --fetch-cheats
+    // 做出来的游戏的默认设定（启动器和游戏内菜单里还能改）
+    @Published var rotation: String { didSet { s_rotation = rotation } }          // DM_ROTATION：auto 跟着转 / landscape 锁横屏 / portrait 锁竖屏
+    @Published var portraitFull: Bool { didSet { s_portraitFull = portraitFull } } // 竖屏时画面顶到最上面（DM_SCREEN_ASPECT=portrait-full）
+    @Published var lanPlay: Bool { didSet { s_lanPlay = lanPlay } }               // 局域网联机（DM_NETWORK=lan）；关 = 离线
     // 通用与步骤
     @Published var lang: String { didSet { s_lang = lang } }
     @Published var langFallback: Bool { didSet { s_langFallback = langFallback } }
@@ -73,6 +77,9 @@ final class Model: ObservableObject {
     @Saved("motion") private var s_motion = true
     @Saved("shaderFiles") private var s_shaderFiles = false
     @Saved("cheats") private var s_cheats = false
+    @Saved("rotation") private var s_rotation = "auto"
+    @Saved("portraitFull") private var s_portraitFull = false
+    @Saved("lanPlay") private var s_lanPlay = false
     @Saved("lang") private var s_lang = "zh-Hans"
     @Saved("langFallback") private var s_langFallback = true
     @Saved("allowDamaged") private var s_allowDamaged = false
@@ -98,10 +105,12 @@ final class Model: ObservableObject {
         ipaDirect = false; showFPS = true; openShare = true; lang = "zh-Hans"; langFallback = true; allowDamaged = false
         makeFolder = true; copyIcon = true; renameFolder = true; saveLog = true; outInGame = false; keepExtracted = true; extraEnv = ""; quickStart = false
         romfs = "separate"; menuOn = true; menuButton = "normal"; menuLang = "auto"; bcCPU = true; motion = true; shaderFiles = false; cheats = false
+        rotation = "auto"; portraitFull = false; lanPlay = false
         ipaDirect = s_ipaDirect; showFPS = s_showFPS; openShare = s_openShare; lang = s_lang; langFallback = s_langFallback; allowDamaged = s_allowDamaged
         makeFolder = s_makeFolder; copyIcon = s_copyIcon; renameFolder = s_renameFolder; saveLog = s_saveLog; outInGame = s_outInGame
         keepExtracted = s_keep; extraEnv = s_env; quickStart = s_quick
         romfs = s_romfs; menuOn = s_menuOn; menuButton = s_menuButton; menuLang = s_menuLang; bcCPU = s_bcCPU; motion = s_motion; shaderFiles = s_shaderFiles; cheats = s_cheats
+        rotation = s_rotation; portraitFull = s_portraitFull; lanPlay = s_lanPlay
         if !gameLanguages.contains(where: { $0.0 == lang }) { lang = "zh-Hans" }
         ensureDocs(); scan()
     }
@@ -183,6 +192,13 @@ final class Model: ObservableObject {
         return e
     }
 
+    // 游戏启动器里这几行的默认值（nxios.pack 改 launcher.json 的 default，不锁定）
+    func launcherDefaults() -> [String: String] {
+        var d = ["DM_ROTATION": rotation, "DM_NETWORK": lanPlay ? "lan" : "off"]
+        if portraitFull { d["DM_SCREEN_ASPECT"] = "portrait-full" }
+        return d
+    }
+
     func effectiveMenuLang() -> String {   // 电脑端 menu_lang：auto = 跟着游戏语言
         if menuLang != "auto" { return menuLang }
         let g = lang.lowercased()
@@ -237,7 +253,7 @@ final class Model: ObservableObject {
         try? fm.removeItem(at: rf)
         let job: [String: Any] = ["bundle": Bundle.main.bundlePath, "rt": support.appendingPathComponent("rt").path, "nsp_dir": game.path,
                                   "keys": (keysFile ?? docs.appendingPathComponent("prod.keys")).path, "out": out.path, "lang": lang, "log": log.path, "args": args,
-                                  "lang_fallback": langFallback, "result": rf.path]
+                                  "lang_fallback": langFallback, "result": rf.path, "defaults": launcherDefaults()]
         let jf = support.appendingPathComponent("job.json")
         guard let data = try? JSONSerialization.data(withJSONObject: job), (try? data.write(to: jf)) != nil else { result = "无法写入任务文件"; return }
         try? fm.removeItem(at: log); fm.createFile(atPath: log.path, contents: nil)
@@ -504,6 +520,20 @@ struct SettingsView: View {
                      + "\n应用名和 Bundle ID 在点游戏后填写。")
             }
             Section {
+                Picker("屏幕方向", selection: $m.rotation) {
+                    Text("自动（跟着设备转）").tag("auto")
+                    Text("锁定横屏").tag("landscape")
+                    Text("锁定竖屏").tag("portrait")
+                }
+                Toggle("竖屏时画面顶到最上面", isOn: $m.portraitFull)
+                Picker("网络", selection: $m.lanPlay) {
+                    Text("离线").tag(false)
+                    Text("局域网联机（同一 Wi-Fi）").tag(true)
+                }
+            } header: { Text("游戏默认设定") } footer: {
+                Text("竖屏时上半是游戏画面，下半是手柄按键。这些是做出来的游戏的默认值，进游戏后在启动器和游戏内菜单里还能改。\n局域网联机：同一个 Wi-Fi 下的几台设备一起玩（模拟 Switch 的本地通信），第一次会询问“本地网络”权限；连任天堂官方服务器的在线联网不支持。")
+            }
+            Section {
                 Picker("游戏语言", selection: $m.lang) { ForEach(gameLanguages, id: \.0) { Text("\($0.1)  (\($0.0))").tag($0.0) } }
                 Toggle("不支持时自动换繁体中文，再不行用默认", isOn: $m.langFallback)
                 Toggle("允许损坏文件（强行打包，可能闪退）", isOn: $m.allowDamaged)
@@ -573,6 +603,7 @@ struct StartView: View {
                 } footer: { Text("这个游戏的应用名、Bundle ID、打包的版本会记住。以后要改：在游戏上左滑点「选项」，或到「移植设置」里关掉。") }
                 Section("将这样做") {
                     Text("打开 App 时：\(m.ipaDirect ? "直接进游戏" : "先显示启动器设置")；显示帧率：\(m.showFPS ? "开" : "关")")
+                    Text("方向：\(["auto": "自动", "landscape": "锁定横屏", "portrait": "锁定竖屏"][m.rotation] ?? m.rotation)；网络：\(m.lanPlay ? "局域网联机" : "离线")")
                     Text("游戏数据：\(m.romfs == "separate" ? "外置（另给 romfs.img）" : "打进 IPA")；体感：\(m.motion ? "开" : "关")\(m.cheats ? "；带金手指" : "")")
                     Text("游戏语言：\(gameLanguages.first { $0.0 == m.lang }?.1 ?? m.lang)\(m.langFallback ? "（不支持时换繁体中文 / 默认）" : "")")
                     Text("IPA 放在：\(m.outInGame ? "游戏文件夹里" : "App 文件夹最上层")\(m.openShare ? "；做完打开分享" : "")")

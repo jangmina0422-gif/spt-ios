@@ -37,6 +37,23 @@ def _identity(v, what='DM_ROMFS_IDENTITY'):
     return v
 
 
+def _launcher_defaults(path, spec):
+    """The converter's own defaults for launcher rows (the app's settings: rotation, picture shape, LAN play): {env: value} as JSON. Only the row's default changes,
+    so the player can still change it in the launcher and the in-game menu (an env.txt line would lock the row). A value the row does not offer is left out."""
+    try: want = json.loads(spec or '{}')
+    except ValueError: return
+    if not want: return
+    with open(path, encoding='utf-8') as f: j = json.load(f)
+    done = []
+    for row in j.get('settings', []):
+        v = want.get(row.get('env'))
+        if v is None: continue
+        ok = v in [o[0] for o in row.get('options', [])] if row.get('kind') == 'choice' else v in (row.get('on'), row.get('off')) if row.get('kind') == 'toggle' else False
+        if ok: row['default'] = v; done.append(f"{row['env']}={v}")
+    with open(path, 'w', encoding='utf-8') as f: json.dump(j, f, ensure_ascii=False, indent=1)
+    if done: t('launcher defaults from the converter: ' + ' '.join(done))
+
+
 def build(env, sh, args):
     dm = os.path.abspath(os.path.join(os.path.dirname(sh), '..', '..'))
     py = sys.executable
@@ -134,6 +151,7 @@ def build(env, sh, args):
     elif os.path.isfile(f'{GD}/pso_manifest.tsv'): shutil.copy2(f'{GD}/pso_manifest.tsv', d)
     else: t(f'no {GD}/pso_manifest.tsv(.gz): no bundled prewarm seed list')
     t('launcher: ' + run(py, f'{dm}/games/settings.py', G, PATCHED, VNACP, f'{d}/launcher.json', what='launcher settings (dm/games/settings.py)', extra_env={'GFXAPI': gfx}))
+    _launcher_defaults(f'{d}/launcher.json', env.get('NXIOS_LAUNCHER_DEFAULTS'))
     if os.path.isfile(VNACP): shutil.copy2(VNACP, f'{d}/control.nacp')
     else: t(f'[RED] no control data at {VNACP}: fs::GetCacheStorageMax fails in the app')
     if gfx == 'nvn': t('no pipeline archive on the iPhone (metal-tt is a Mac tool): the device builds the pipeline bases at its first start if it takes the Metal 4 path')

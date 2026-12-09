@@ -21,6 +21,7 @@ targets:
         UIFileSharingEnabled: true            # Documents (NSPs, prod.keys, IPAs) in the Files app
         LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]   # iPad：四个方向都能转
         UIApplicationSupportsIndirectInputEvents: true
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: local.spt.converter

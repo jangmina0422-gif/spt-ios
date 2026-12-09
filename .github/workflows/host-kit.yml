@@ -22,11 +22,11 @@ jobs:
           llvm/bin/clang --version | head -1; ls llvm/bin | grep -E '^(ld64.lld|llvm-ar|llvm-objdump)$'
       - name: 生成并核对宿主工具包
         run: python3 tools/hostkit.py upstream/nxnative/dm "$PWD/kit" "$PWD/llvm"
-      - name: 按钮图标字体（make_ext_font.py 要 fontTools，手机上的 Python 没有）
+      - name: 共享字体替身（make_shared_fonts.py 要 fontTools 和 macOS 的 Arial Unicode，手机上都没有）
         run: |
           python3 -m venv fv && fv/bin/pip install -q fonttools
-          mkdir -p kit/font && fv/bin/python upstream/nxnative/dm/tools/make_ext_font.py kit/font/nintendo_ext.ttf
-          ls -la kit/font
+          mkdir -p kit/font && fv/bin/python upstream/nxnative/dm/tools/make_shared_fonts.py kit/font
+          ls -la kit/font; du -sh kit/font
       - name: 上传
         env:
           GH_TOKEN: ${{ github.token }}

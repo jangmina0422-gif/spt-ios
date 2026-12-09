@@ -18,7 +18,9 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
     RT = Path(rt); REPO = RT / 's2' / 'nxnative'
     proc.install(bin_dir=str(RT / 'bin'))
     xlate = REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
-    tools.register_native(str(xlate))
+    extract = REPO / 'dm/tools/nx_extract_bin/nx_extract'
+    spvc = REPO / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'
+    tools.register_native(str(xlate), str(extract), str(spvc))
     for name in ('nx_extract', 'dmsh_xlate', 'spirv-cross'):
         fn = (dylibs or {}).get(name)
         exe = os.environ.get('NXIOS_EXEC_' + name.upper().replace('-', '_'))
@@ -30,22 +32,26 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
         from .cc import Nxcc
         pack.NXCC = Nxcc(str(nxcc))
     proc.placeholders()
-    # the chain's tool fingerprints read the translator's files (dmsh_chain.py tools_now): placeholders where the Mac build keeps them
-    xlate.parent.mkdir(parents=True, exist_ok=True)
-    for n in ('dmsh_xlate', 'dmsh_xlate.dll', 'Ryujinx.Graphics.Shader.dll', 'Ryujinx.Common.dll'):
-        f = xlate.parent / n
-        if not f.exists(): f.write_text(f'nxios: {n} is part of nxtools.dylib (built from dm/gfx/tools/dmsh_xlate)\n')
+    # the engine's Mac executables: placeholders where it keeps them (the scripts stat them and run them by path; nxios.proc runs the dylibs' entry points instead)
+    for f, what in ((xlate, 'nxtools.dylib (built from dm/gfx/tools/dmsh_xlate)'), (extract, 'nxtools.dylib (built from dm/tools/nx_extract)'), (spvc, 'nxspirv.dylib (SPIRV-Cross)')):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if not f.exists(): f.write_text(f'nxios: {f.name} is part of {what}\n')
+        os.chmod(f, 0o755)   # tool_lock finds SPIRV-Cross with shutil.which
     # the chain lock records the Mac's prebuilt translator and Apple's compilers: here the translator is built from the in-repo source (dmsh_xlate --source-sha checks that) and
     # the libraries hold MSL source; as own_compilers.py does for a Mac's own compilers, the differences are noted, not fatal
-    sys.path.insert(0, str(REPO / 'dm/gfx/tools')); import dmsh_chain
-    strict = dmsh_chain.check_tools
-    def check_tools():
-        bad = strict()
-        keep = [b for b in bad if b.startswith('the translator was not built') or b.endswith('/ actual missing')]
+    # dmsh_build.py runs (through own_compilers.py, in this process: nxios.proc shares the modules) tool_lock.check_tools first. Here the translator is nxtools.dylib built from the
+    # in-repo source (dmsh_xlate --source-sha checks that), SPIRV-Cross is nxspirv.dylib and the libraries hold MSL source: as own_compilers.py does for a Mac's own compilers, those
+    # differences from the lock are noted, not fatal; a translator from other source, or one that does not run, still stops the build
+    sys.path.insert(0, str(REPO / 'dm/gfx/tools')); import tool_lock
+    strict = tool_lock.check_tools
+    def check_tools(check_metal=True):
+        bad = strict(check_metal)
+        keep = [b for b in bad if b.startswith('the translator') or (b.endswith('/ actual missing') and not b.startswith('metal_'))]
         note = [b for b in bad if b not in keep]
-        if note: print('note: iPhone build: translator from the in-repo source, MSL kept as source (compiled on the device); not the lock\'s tools: ' + '; '.join(note), flush=True)
+        if note: print('note: iPhone build: translator and SPIRV-Cross from the in-repo source in the app, MSL kept as source (compiled on the device); not the lock\'s tools: ' + '; '.join(note), flush=True)
         return keep
-    dmsh_chain.check_tools = check_tools
+    tool_lock.check_tools = check_tools
+    os.environ['DM_ALLOW_OTHER_METAL'] = '1'   # own_compilers.py --check-metal: the "compiler" keeps MSL source (nxios.tools xcrun)
     os.environ.setdefault('TMPDIR', str(RT / 'tmp')); (RT / 'tmp').mkdir(exist_ok=True)
     if os.name == 'nt':   # a Windows test bed: the tools look up Apple's clonefile in the process (ctypes.CDLL(None)), which Windows cannot open; they fall back to a copy without it
         import ctypes
@@ -80,7 +86,7 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
     b._nxios_fallback = lang_fallback
     b.TOOL_PATHS = [str(RT / 'bin')]
     if os.name == 'nt': b.can_clone = lambda d: False   # a Windows test bed: clonefile is Apple's (the iPhone has it)
-    argv = [str(nsp_dir), '-k', str(keys), '-o', str(out_ipa), '--progress', 'json', '--no-heap-check', *extra]
+    argv = [str(nsp_dir), '-k', str(keys), '-o', str(out_ipa), '--progress', 'json', '--no-heap-check', '--gpu', 'none', '--allow-other-metal', *extra]   # --gpu none: the pipeline archive needs metal-tt (a Mac tool)
     if language: argv += ['-l', language]
     return b.cli(argv)
 

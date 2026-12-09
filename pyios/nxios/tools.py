@@ -117,9 +117,9 @@ def _native(name):
     return h
 
 
-def register_native(xlate_path):
-    tool('nx_extract')(_native('nx_extract'))
-    tool('spirv-cross')(_native('spirv-cross'))
+def register_native(xlate_path, extract_path=None, spvc_path=None):   # the engine's committed Mac executables, by path (placeholders on the device) and by name
+    tool('nx_extract', paths=[extract_path] if extract_path else [])(_native('nx_extract'))
+    tool('spirv-cross', paths=[spvc_path] if spvc_path else [])(_native('spirv-cross'))
     tool('dmsh_xlate', paths=[xlate_path] if xlate_path else [])(_native('dmsh_xlate'))
 
 

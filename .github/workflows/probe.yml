@@ -41,5 +41,6 @@ jobs:
           file out-ios/*.dylib
           nm -gU out-ios/*.dylib | grep -E "nx_extract_main|dmsh_xlate_main"
           otool -L out-ios/*.dylib
-          test -f out-ios/nxtools.dylib      - uses: actions/upload-artifact@v4
+          test -f out-ios/nxtools.dylib
+      - uses: actions/upload-artifact@v4
         with: { name: nxtools-ios, path: out-ios/ }

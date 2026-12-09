@@ -78,7 +78,8 @@ jobs:
           tar -czf python-ios.tar.gz py-ios site-packages
           ls -la python-ios.tar.gz
       - name: 上传到私有仓库的 Release（不占 Actions 存储额度）
-        env: { GH_TOKEN: ${{ github.token }} }
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release view build-python-ios >/dev/null 2>&1 || gh release create build-python-ios --title python-ios --notes 'CPython 3.14.11 iOS arm64，官方源码编译'
           gh release upload build-python-ios python-ios.tar.gz --clobber

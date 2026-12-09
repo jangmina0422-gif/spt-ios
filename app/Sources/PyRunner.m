@@ -42,7 +42,19 @@ void nxr_run(NSString *bundle, NSString *job, void (^done)(int rc, NSString *err
         if (g_ready) {
             setenv("NXAPP_JOB", job.UTF8String, 1);
             PyGILState_STATE g = PyGILState_Ensure();
-            rc = PyRun_SimpleString("import nxios.app\nnxios.app.run()\n");
+            // Anything that goes wrong before nxios.app.run() opens the log (an import, the job file) is written to the log and to <job>.err, so the app can show it
+            rc = PyRun_SimpleString(
+                "import os, json, traceback\n"
+                "try:\n"
+                "    import nxios.app\n"
+                "    nxios.app.run()\n"
+                "except BaseException:\n"
+                "    _t = traceback.format_exc()\n"
+                "    try:\n"
+                "        with open(json.load(open(os.environ['NXAPP_JOB'], encoding='utf-8'))['log'], 'a', encoding='utf-8') as _f: _f.write(_t)\n"
+                "    except BaseException: pass\n"
+                "    with open(os.environ['NXAPP_JOB'] + '.err', 'w', encoding='utf-8') as _f: _f.write(_t)\n"
+                "    raise RuntimeError('nxios failed') from None\n");
             PyGILState_Release(g);
         } else rc = -1;
         dispatch_async(dispatch_get_main_queue(), ^{ done(rc, err); });

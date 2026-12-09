@@ -256,7 +256,7 @@ final class Model: ObservableObject {
                                   "lang_fallback": langFallback, "result": rf.path, "defaults": launcherDefaults()]
         let jf = support.appendingPathComponent("job.json")
         guard let data = try? JSONSerialization.data(withJSONObject: job), (try? data.write(to: jf)) != nil else { result = "无法写入任务文件"; return }
-        try? fm.removeItem(at: log); fm.createFile(atPath: log.path, contents: nil)
+        try? fm.removeItem(at: log); fm.createFile(atPath: log.path, contents: nil); try? fm.removeItem(atPath: jf.path + ".err")
         running = true; stage = "启动 Python…"; step = ""; lines = []; nLines = 0; result = ""
         logURL = log; logPos = 0; partial = Data()
         UIApplication.shared.isIdleTimerDisabled = true
@@ -266,7 +266,14 @@ final class Model: ObservableObject {
             self.tail(); self.timer?.invalidate(); self.timer = nil
             self.running = false; UIApplication.shared.isIdleTimerDisabled = false
             if let err { self.result = "Python 启动失败：\(err)" }
-            else if self.result.isEmpty { self.result = rc == 0 ? "转换脚本已结束" : "转换脚本出错（\(rc)），详见日志" }
+            else if self.result.isEmpty {
+                if rc == 0 { self.result = "转换脚本已结束" }
+                else if let e = try? String(contentsOfFile: jf.path + ".err", encoding: .utf8), !e.isEmpty {
+                    let last = e.split(separator: "\n").last.map(String.init) ?? e
+                    self.result = "转换脚本出错：\(last)（完整错误在打包日志.txt）"
+                    for l in e.split(separator: "\n") { self.add(String(l)) }
+                } else { self.result = "转换脚本出错（\(rc)），详见日志" }
+            }
             if err == nil && rc == 0 && self.fm.fileExists(atPath: out.path) { self.finish(game: game, ipa: out, log: log, resultFile: rf) }
             else if !self.saveLog && err == nil && rc == 0 { try? self.fm.removeItem(at: log) }
             self.scan()

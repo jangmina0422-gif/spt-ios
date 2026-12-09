@@ -1,7 +1,7 @@
 # The iPhone converter's native parts, besides the compiler (llvm-ios.yml) and Python (python-ios.yml):
 #   nxtools.dylib   nx_extract + the shader translator (NativeAOT), entries *_main and *_run (output to given fds, several threads at once)
 #   nxspirv.dylib   spirv-cross's command line as nx_spirv_cross_run (official source, tag checked against its commit)
-#   host check      the game host (upstream/nxnative) built for the Mac with Xcode: the host source changes (mtl_srclib) compile
+#   host check      the game host (upstream/nxnative, NX2Apple's engine) built for the Mac with Xcode, and every iOS host source compiled for the iPhone (the engine's compile_check.py)
 # Outputs go to the private repository's release build-native (the Actions artifact storage is full)
 name: native-ios
 on: workflow_dispatch
@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '10.0.x' }
+      - name: 源码和引擎一致（tools/nxtools_src.py）
+        run: python3 tools/nxtools_src.py && git diff --exit-code nxtools/src
       - name: iPhone 版 nxtools
         run: |
           dotnet workload install mobile-librarybuilder > /dev/null
@@ -80,15 +82,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: 用 Xcode 编 Mac 版宿主（含着色器源码加载的改动）
+      - name: 用 Xcode 编 Mac 版宿主
         run: |
           ls -d /Applications/Xcode*.app; X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version
           cd upstream/nxnative/dm/host
           make -j5 GAME=0100346017304000 dmhost > ../../../../host.log 2>&1 || { grep -E "error|Undefined|referenced from|ld: |duplicate symbol" ../../../../host.log | head -40; echo ----; tail -25 ../../../../host.log; exit 1; }
           ls -la dmhost; grep -c warning ../../../../host.log || true
-      - name: 同样的源码按 iPhone 目标编 mtl_srclib.m 和 nvn_mtl.m（只编译不链接）
-        run: |
-          cd upstream/nxnative/dm
-          for f in gfx/nvn/mtl_srclib.m gfx/nvn/nvn_mtl.m gfx/vk/hle_vk.m gfx/gl/hle_gl.m; do
-            xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=26.0 -mcpu=apple-a18 -fobjc-arc -O1 -Igfx/nvn/include -Ithird_party/vulkan-headers/include -Ihost/gen/0100346017304000 -Ihost \
-              -c $f -o /tmp/$(basename $f).o || exit 1; echo "ok $f"; done
+      - name: iPhone 目标编译全部宿主源码（引擎的 compile_check.py，含 mtl_srclib.m）
+        run: set -o pipefail; GAME=0100346017304000 python3 upstream/nxnative/dm/ios/tools/compile_check.py 2>&1 | tail -60

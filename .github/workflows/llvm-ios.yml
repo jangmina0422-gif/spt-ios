@@ -51,7 +51,7 @@ jobs:
           D=src/clang/tools/driver
           INC="-Isrc/llvm/include -Iios/include -Isrc/clang/include -Iios/tools/clang/include -Isrc/lld/include -Iios/tools/lld/include"
           mkdir -p o out
-          for f in nxcc/nxcc.cpp $D/driver.cpp $D/cc1_main.cpp $D/cc1as_main.cpp; do
+          for f in nxcc/nxcc.cpp $D/driver.cpp $D/cc1_main.cpp $D/cc1as_main.cpp $D/cc1gen_reproducer_main.cpp; do
             xcrun -sdk iphoneos clang++ -c -arch arm64 -miphoneos-version-min=15.0 -std=c++17 -O2 -fno-rtti -fvisibility=hidden $INC -o o/$(basename $f .cpp).o $f
           done
           xcrun -sdk iphoneos clang++ -dynamiclib -arch arm64 -miphoneos-version-min=15.0 -o out/nxcc.dylib -install_name @rpath/nxcc.dylib \

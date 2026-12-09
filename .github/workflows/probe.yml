@@ -26,10 +26,20 @@ jobs:
           dotnet workload list
       - name: iPhone 版
         run: |
-          dotnet publish nxtools/nxtools.csproj -c Release -r ios-arm64 -p:NativeLib=Shared -o out-ios 2>&1 | grep -E "error|->" | tail -40
+          set +e
+          echo "=== 方法 A：net10.0 + 运行时包"
+          dotnet publish nxtools/nxtools.csproj -c Release -r ios-arm64 -p:NativeLib=Shared -p:PublishAotUsingRuntimePack=true -o out-ios > a.log 2>&1
+          echo "A rc=$?"; grep -E "error|warn|->" a.log | grep -v "warning IL" | tail -25
+          if [ ! -f out-ios/nxtools.dylib ]; then
+            echo "=== 方法 B：net10.0-ios"
+            dotnet workload install ios 2>&1 | tail -3
+            xcodebuild -version
+            dotnet publish nxtools/nxtools.csproj -c Release -f net10.0-ios -r ios-arm64 -p:TargetFrameworks=net10.0-ios -p:TargetFramework=net10.0-ios -p:NativeLib=Shared -p:PublishAotUsingRuntimePack=true -o out-ios > b.log 2>&1
+            echo "B rc=$?"; grep -E "error|->" b.log | tail -25
+          fi
           ls -la out-ios
           file out-ios/*.dylib
-          nm -gU out-ios/nxtools.dylib | grep -E "nx_extract_main|dmsh_xlate_main"
-          otool -L out-ios/nxtools.dylib
-      - uses: actions/upload-artifact@v4
+          nm -gU out-ios/*.dylib | grep -E "nx_extract_main|dmsh_xlate_main"
+          otool -L out-ios/*.dylib
+          test -f out-ios/nxtools.dylib      - uses: actions/upload-artifact@v4
         with: { name: nxtools-ios, path: out-ios/ }

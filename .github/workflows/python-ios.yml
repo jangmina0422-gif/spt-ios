@@ -66,9 +66,9 @@ jobs:
           LD="-F$FW -framework Python"
           python3.14 pyios/cross_ext.py crypto dl/pycryptodome-4.7.0 $SP $SUF -- $CC -- $LD
           python3.14 pyios/cross_ext.py lz4 dl/lz4-4.4.5 $SP $SUF -- $CC -- $LD
-          cmake -G Ninja -S dl/capstone-5.0.9/src -B cs -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=$MINOS \
+          cmake -G Ninja -S dl/capstone-5.0.9/src -B cs -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=$MINOS \
             -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON -DBUILD_SHARED_LIBS=ON -DCAPSTONE_BUILD_TESTS=OFF \
-            -DCAPSTONE_BUILD_CSTOOL=OFF -DCAPSTONE_BUILD_STATIC=OFF > /dev/null && ninja -C cs > /dev/null
+            -DCAPSTONE_BUILD_CSTOOL=OFF -DCAPSTONE_BUILD_STATIC=OFF > /dev/null; ninja -C cs > /dev/null
           cp -R dl/capstone-5.0.9/capstone $SP/ && rm -rf $SP/capstone/lib && mkdir -p $SP/capstone/lib && cp cs/libcapstone*.dylib $SP/capstone/lib/
           find $SP -name "*.so" -o -name "*.dylib" | wc -l; file $SP/capstone/lib/*.dylib | head -3; du -sh $SP
       - name: 打包

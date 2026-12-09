@@ -105,7 +105,8 @@ subprocess.run([AR, 'rcs', os.path.join(kit, 'lib', 'libvpx.a')] + vo, check=Tru
 rt = glob.glob(os.path.join(os.path.dirname(sh('xcrun', '-f', 'clang')), '..', 'lib', 'clang', '*', 'lib', 'darwin', 'libclang_rt.ios.a'))
 assert rt, 'Xcode 里找不到 libclang_rt.ios.a'
 shutil.copy2(rt[0], os.path.join(kit, 'lib', 'libclang_rt.ios.a'))
-b['frameworks'] = sorted(fws | {'UIKit', 'Foundation'})
+b['frameworks'] = sorted(f for f in fws | {'UIKit', 'Foundation'} if os.path.exists(f'{SDK}/System/Library/Frameworks/{f}.framework/{f}.tbd'))   # 只有头文件的框架（CoreAudioTypes 等）不链接
+print('链接的框架:', ' '.join(b['frameworks']))
 # 伪造一个小模块测试嵌入（gen_embed.py 的 .incbin 分段 + -segprot 可写段）
 fake = f'{W}/fake'; os.makedirs(fake)
 with open(f'{fake}/main.fixups.tsv', 'w') as f: f.write('# TEXT_END 0x8000\n# PATCH_OFF 0x10000\n# KEY_PAGE_OFF 0x8000\n# KEY_PAGE_SIZE 0x4000\n')

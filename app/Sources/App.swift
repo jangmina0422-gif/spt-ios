@@ -33,7 +33,22 @@ final class Model: ObservableObject {
     private var partial = Data()
     private var nLines = 0
 
-    init() { scan() }
+    init() { ensureDocs(); scan() }
+
+    // “文件”App 不显示空的 Documents，所以首次启动时放一份说明，让“Switch 转换”文件夹出现
+    func ensureDocs() {
+        try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        let readme = docs.appendingPathComponent("使用说明.txt")
+        if !fm.fileExists(atPath: readme.path) {
+            let text = """
+            把 prod.keys 放在这个文件夹（和本说明同一层）。
+            每个游戏建一个文件夹，把 NSP（本体、更新、DLC）放进去；直接放在这里的单个 NSP 会自动移进同名文件夹。
+            回到“Switch 转换”App，下拉刷新，点游戏开始转换。转换日志在游戏文件夹里的“转换日志.txt”。
+
+            """
+            try? text.write(to: readme, atomically: true, encoding: .utf8)
+        }
+    }
 
     func scan() {
         // 文件夹最上层的单个 NSP：挪进同名文件夹（转换脚本以文件夹为单位，生成的工作文件也放在那里）

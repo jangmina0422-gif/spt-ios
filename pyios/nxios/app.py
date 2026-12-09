@@ -1,5 +1,5 @@
 # The converter app's entry (Sources/PyRunner.m runs `nxios.app.run()` with NXAPP_JOB = a JSON file):
-#   {"bundle", "rt", "nsp_dir", "keys", "out", "lang", "log", "args"}   args: the NSP script's other options (--show-fps, --app-name, --env-file, ...), from the app's settings
+#   {"bundle", "rt", "nsp_dir", "keys", "out", "lang", "log", "args", "lang_fallback", "result"}   args: the NSP script's other options (--show-fps, --app-name, --env-file, ...), from the app's settings
 # All output (the NSP script's JSON progress events and the tools' text) goes to the job's log file, which the app's screen follows.
 # The runtime folder rt (nxnative: written to while converting) is copied out of the read-only app bundle when the bundle's copy changed.
 import ctypes, json, os, shutil, sys, traceback
@@ -34,8 +34,47 @@ def _run(job):
     dylibs = {'nx_extract': _entry(tools, 'nx_extract_run'), 'dmsh_xlate': _entry(tools, 'dmsh_xlate_run'), 'spirv-cross': _entry(spvc, 'nx_spirv_cross_run')}
     from nxios import ipa
     ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
-    try: return ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, [str(a) for a in job.get('args') or ()]) or 0
-    except SystemExit as e: return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    try: rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, [str(a) for a in job.get('args') or ()], bool(job.get('lang_fallback'))) or 0
+    except SystemExit as e: rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    if rc == 0 and job.get('result'):
+        try: _result(job['nsp_dir'], job['result'])
+        except Exception as e: print(f'nxios: game name / icon not found ({e})', flush=True)
+    return rc
+
+
+NACP_ORDER = (14, 13, 0, 2)   # the Windows tool's order for the folder name: Simplified Chinese, Traditional Chinese, American English, Japanese, then any
+
+
+def _nacp_name(path):
+    import struct, zlib
+    b = open(path, 'rb').read(); t = b[:0x3000]
+    try:
+        z = zlib.decompress(b[2:2 + struct.unpack_from('<H', b)[0]], -15)
+        if len(z) == 0x6000: t = z
+    except Exception: pass
+    names = []
+    for i in range(len(t) // 0x300):
+        n = t[i * 0x300:i * 0x300 + 0x200].split(b'\0', 1)[0]
+        try: names.append(n.decode('utf-8').strip())
+        except UnicodeDecodeError: names.append('')
+    for i in (*NACP_ORDER, *range(len(names))):
+        if i < len(names) and names[i] and names[i].isprintable(): return names[i]
+    return ''
+
+
+def _result(nsp_dir, out):   # what the app needs after a build: the game's name (to rename the folder) and its icon (to put in the folder)
+    import glob
+    vs = []
+    for d in glob.glob(os.path.join(nsp_dir, '*_build')):
+        for sub in ('extract', 'info'):
+            vs += [v for v in glob.glob(os.path.join(d, sub, 'v*')) if os.path.basename(v)[1:].isdigit()]
+    vs.sort(key=lambda v: int(os.path.basename(v)[1:]))
+    name = icon = ''
+    for v in [vs[0]] + vs[::-1] if vs else []:   # the base game's name first (an update keeps it), the newest icon
+        if not name and os.path.isfile(os.path.join(v, 'control.nacp')): name = _nacp_name(os.path.join(v, 'control.nacp'))
+    for v in vs[::-1]:
+        if os.path.isfile(os.path.join(v, 'icon.jpg')): icon = os.path.join(v, 'icon.jpg'); break
+    with open(out, 'w', encoding='utf-8') as f: json.dump({'name': name, 'icon': icon}, f, ensure_ascii=False)
 
 
 def run(path=None):

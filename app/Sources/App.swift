@@ -1,6 +1,6 @@
-// Switch 游戏 → iPhone IPA 转换器。
-// 用法：用“文件”App 把 prod.keys 和游戏 NSP（每个游戏一个文件夹，更新和 DLC 放在同一个文件夹）放进本 App 的文件夹，点游戏开始转换；
-// 生成的 IPA 用“分享”交给自己的签名工具安装。转换要在前台进行（切到后台 iOS 会暂停它），期间屏幕保持常亮。
+// Switch 游戏 → iPhone IPA 转换器。界面和选项照 Windows 版「Switch 移植工具」的「移植」页：游戏、iOS · IPA、通用与步骤。
+// 用法：点「打开本 App 的文件夹」，放 prod.keys 和游戏 NSP（每个游戏一个文件夹，更新和 DLC 放在同一个文件夹），回来点游戏开始；
+// 生成的 IPA 用「分享」交给签名工具（例如万能签）安装。转换要在前台进行（切到后台 iOS 会暂停它），期间屏幕保持常亮。
 import SwiftUI
 import UIKit
 
@@ -12,6 +12,16 @@ struct ConverterApp: App {
 
 struct LogLine: Identifiable { let id: Int; let text: String; let red: Bool }
 
+// 选项都记在 UserDefaults，下次打开还是上次的选择（同电脑端的 config.json）
+@propertyWrapper struct Saved<T> {
+    let key: String; let initial: T
+    init(wrappedValue: T, _ key: String) { self.key = "opt2." + key; initial = wrappedValue }
+    var wrappedValue: T {
+        get { UserDefaults.standard.object(forKey: key) as? T ?? initial }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
 final class Model: ObservableObject {
     @Published var games: [URL] = []
     @Published var ipas: [URL] = []
@@ -22,16 +32,38 @@ final class Model: ObservableObject {
     @Published var step = ""
     @Published var lines: [LogLine] = []
     @Published var result = ""
-    // 转换设置（和电脑端 build_ipa_from_nsp.py 的选项对应），记在 UserDefaults
-    @Published var lang = UserDefaults.standard.string(forKey: "opt.lang") ?? "" { didSet { save("opt.lang", lang) } }   // 空 = 按游戏自动选
-    @Published var launcher = UserDefaults.standard.object(forKey: "opt.launcher") as? Bool ?? true { didSet { save("opt.launcher", launcher) } }   // 打开游戏时先显示启动器设置
-    @Published var fps = UserDefaults.standard.string(forKey: "opt.fps") ?? "" { didSet { save("opt.fps", fps) } }       // 不显示启动器时的帧率：空 = 游戏默认
-    @Published var opmode = UserDefaults.standard.string(forKey: "opt.opmode") ?? "" { didSet { save("opt.opmode", opmode) } }   // 不显示启动器时的主机模式：空 = 游戏默认
-    @Published var showFPS = UserDefaults.standard.object(forKey: "opt.showFPS") as? Bool ?? true { didSet { save("opt.showFPS", showFPS) } }
-    @Published var keepExtracted = UserDefaults.standard.object(forKey: "opt.keep") as? Bool ?? true { didSet { save("opt.keep", keepExtracted) } }
-    @Published var allowDamaged = UserDefaults.standard.object(forKey: "opt.damaged") as? Bool ?? false { didSet { save("opt.damaged", allowDamaged) } }
-    @Published var extraEnv = UserDefaults.standard.string(forKey: "opt.env") ?? "" { didSet { save("opt.env", extraEnv) } }   // 额外的环境开关，一行一个 KEY=VALUE
-    private func save(_ k: String, _ v: Any) { UserDefaults.standard.set(v, forKey: k) }
+    @Published var shareIPA: URL?
+
+    // iOS · IPA
+    @Published var ipaDirect: Bool { didSet { s_ipaDirect = ipaDirect } }        // 打开 App 直接进游戏（DM_LAUNCHER=0）
+    @Published var showFPS: Bool { didSet { s_showFPS = showFPS } }
+    @Published var openShare: Bool { didSet { s_openShare = openShare } }        // 做完打开分享（交给签名工具）
+    // 通用与步骤
+    @Published var lang: String { didSet { s_lang = lang } }
+    @Published var langFallback: Bool { didSet { s_langFallback = langFallback } }
+    @Published var allowDamaged: Bool { didSet { s_allowDamaged = allowDamaged } }
+    @Published var makeFolder: Bool { didSet { s_makeFolder = makeFolder } }
+    @Published var copyIcon: Bool { didSet { s_copyIcon = copyIcon } }
+    @Published var renameFolder: Bool { didSet { s_renameFolder = renameFolder } }
+    @Published var saveLog: Bool { didSet { s_saveLog = saveLog } }
+    @Published var outInGame: Bool { didSet { s_outInGame = outInGame } }       // 保存位置：游戏文件夹里 / App 文件夹最上层
+    // 高级（电脑端没有界面，脚本本身有的选项）
+    @Published var keepExtracted: Bool { didSet { s_keep = keepExtracted } }
+    @Published var extraEnv: String { didSet { s_env = extraEnv } }
+
+    @Saved("ipaDirect") private var s_ipaDirect = false
+    @Saved("showFPS") private var s_showFPS = true
+    @Saved("openShare") private var s_openShare = true
+    @Saved("lang") private var s_lang = "zh-Hans"
+    @Saved("langFallback") private var s_langFallback = true
+    @Saved("allowDamaged") private var s_allowDamaged = false
+    @Saved("makeFolder") private var s_makeFolder = true
+    @Saved("copyIcon") private var s_copyIcon = true
+    @Saved("renameFolder") private var s_renameFolder = true
+    @Saved("saveLog") private var s_saveLog = true
+    @Saved("outInGame") private var s_outInGame = false
+    @Saved("keep") private var s_keep = true
+    @Saved("env") private var s_env = ""
 
     let fm = FileManager.default
     var docs: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
@@ -42,7 +74,15 @@ final class Model: ObservableObject {
     private var partial = Data()
     private var nLines = 0
 
-    init() { ensureDocs(); scan() }
+    init() {
+        ipaDirect = false; showFPS = true; openShare = true; lang = "zh-Hans"; langFallback = true; allowDamaged = false
+        makeFolder = true; copyIcon = true; renameFolder = true; saveLog = true; outInGame = false; keepExtracted = true; extraEnv = ""
+        ipaDirect = s_ipaDirect; showFPS = s_showFPS; openShare = s_openShare; lang = s_lang; langFallback = s_langFallback; allowDamaged = s_allowDamaged
+        makeFolder = s_makeFolder; copyIcon = s_copyIcon; renameFolder = s_renameFolder; saveLog = s_saveLog; outInGame = s_outInGame
+        keepExtracted = s_keep; extraEnv = s_env
+        if !gameLanguages.contains(where: { $0.0 == lang }) { lang = "zh-Hans" }
+        ensureDocs(); scan()
+    }
 
     // “文件”App 不显示空的 Documents，所以首次启动时放一份说明，让“Switch 转换”文件夹出现
     func ensureDocs() {
@@ -51,42 +91,42 @@ final class Model: ObservableObject {
         if !fm.fileExists(atPath: readme.path) {
             let text = """
             把 prod.keys 放在这个文件夹（和本说明同一层）。
-            每个游戏建一个文件夹，把 NSP（本体、更新、DLC）放进去；直接放在这里的单个 NSP 会自动移进同名文件夹。
-            回到“Switch 转换”App，下拉刷新，点游戏开始转换。转换日志在游戏文件夹里的“转换日志.txt”。
+            每个游戏建一个文件夹，把 NSP（本体、更新、DLC）放进去；直接放在这里的单个 NSP 会自动移进新建的文件夹。
+            回到“Switch 转换”App，下拉刷新，点游戏开始转换。
 
             """
             try? text.write(to: readme, atomically: true, encoding: .utf8)
         }
     }
 
+    func isDir(_ u: URL) -> Bool { (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }
+    func list(_ u: URL) -> [URL] { (try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey])) ?? [] }
+
     func scan() {
-        // 文件夹最上层的单个 NSP：挪进同名文件夹（转换脚本以文件夹为单位，生成的工作文件也放在那里）
-        let top = (try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        for u in top where u.pathExtension.lowercased() == "nsp" {
-            let d = docs.appendingPathComponent(u.deletingPathExtension().lastPathComponent)
-            try? fm.createDirectory(at: d, withIntermediateDirectories: true)
-            try? fm.moveItem(at: u, to: d.appendingPathComponent(u.lastPathComponent))
+        // 单个游戏文件：新建文件夹并移进去（文件夹名：文件名里的游戏 ID，没有就用文件名；做完后可再改成游戏名）
+        if makeFolder {
+            for u in list(docs) where gameExts.contains(u.pathExtension.lowercased()) {
+                let base = u.deletingPathExtension().lastPathComponent
+                let d = docs.appendingPathComponent(String((titleIDs(in: base).first ?? base).prefix(60)))
+                try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+                try? fm.moveItem(at: u, to: d.appendingPathComponent(u.lastPathComponent))
+            }
         }
-        let all = (try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        games = all.filter { u in
-            ((try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) &&
-            ((try? fm.contentsOfDirectory(atPath: u.path)) ?? []).contains { $0.lowercased().hasSuffix(".nsp") }
-        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        ipas = all.filter { $0.pathExtension.lowercased() == "ipa" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let all = list(docs)
+        games = all.filter { isDir($0) && list($0).contains { gameExts.contains($0.pathExtension.lowercased()) } }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        ipas = (all + games.flatMap { list($0) }).filter { $0.pathExtension.lowercased() == "ipa" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         keysOK = fm.fileExists(atPath: docs.appendingPathComponent("prod.keys").path)
-        if let v = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage {
-            free = ByteCountFormatter.string(fromByteCount: v, countStyle: .file)
-        }
+        free = freeSpace().map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? ""
     }
 
-    // 写进游戏 IPA 的 dm/env.txt 的开关（游戏启动时读取；启动器里这些项显示但不能改）
+    func freeSpace() -> Int64? { try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage }
+
+    // 写进游戏 IPA 的 dm/env.txt 的开关（游戏启动时读取）
     func envLines() -> [String] {
         var e: [String] = []
-        if !launcher {
-            e.append("DM_LAUNCHER=0")
-            if !fps.isEmpty { e.append("DM_FPS_TARGET=\(fps)") }
-            if !opmode.isEmpty { e.append("DM_OPMODE=\(opmode)") }
-        }
+        if ipaDirect { e.append("DM_LAUNCHER=0") }
         for raw in extraEnv.split(whereSeparator: \.isNewline) {
             let l = raw.trimmingCharacters(in: .whitespaces)
             if let eq = l.firstIndex(of: "="), eq != l.startIndex, !l.hasPrefix("#") { e.append(l) }
@@ -94,10 +134,14 @@ final class Model: ObservableObject {
         return e
     }
 
+    func outURL(_ game: URL) -> URL {
+        (outInGame ? game : docs).appendingPathComponent(game.lastPathComponent + ".ipa")
+    }
+
     func start(_ game: URL, name: String = "", bundleID: String = "", package: String = "") {
         guard !running else { return }
-        let out = docs.appendingPathComponent(game.lastPathComponent + ".ipa")
-        let log = game.appendingPathComponent("转换日志.txt")
+        let out = outURL(game)
+        let log = game.appendingPathComponent("打包日志.txt")
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
         var args = [showFPS ? "--show-fps" : "--no-show-fps", keepExtracted ? "--keep-extracted" : "--no-keep-extracted"]
         if allowDamaged { args.append("--allow-damaged") }
@@ -111,8 +155,11 @@ final class Model: ObservableObject {
             guard (try? (env.joined(separator: "\n") + "\n").write(to: ef, atomically: true, encoding: .utf8)) != nil else { result = "无法写入环境开关文件"; return }
             args += ["--env-file", ef.path]
         }
+        let rf = support.appendingPathComponent("result.json")
+        try? fm.removeItem(at: rf)
         let job: [String: Any] = ["bundle": Bundle.main.bundlePath, "rt": support.appendingPathComponent("rt").path, "nsp_dir": game.path,
-                                  "keys": docs.appendingPathComponent("prod.keys").path, "out": out.path, "lang": lang, "log": log.path, "args": args]
+                                  "keys": docs.appendingPathComponent("prod.keys").path, "out": out.path, "lang": lang, "log": log.path, "args": args,
+                                  "lang_fallback": langFallback, "result": rf.path]
         let jf = support.appendingPathComponent("job.json")
         guard let data = try? JSONSerialization.data(withJSONObject: job), (try? data.write(to: jf)) != nil else { result = "无法写入任务文件"; return }
         try? fm.removeItem(at: log); fm.createFile(atPath: log.path, contents: nil)
@@ -126,11 +173,39 @@ final class Model: ObservableObject {
             self.running = false; UIApplication.shared.isIdleTimerDisabled = false
             if let err { self.result = "Python 启动失败：\(err)" }
             else if self.result.isEmpty { self.result = rc == 0 ? "转换脚本已结束" : "转换脚本出错（\(rc)），详见日志" }
+            if err == nil && rc == 0 && self.fm.fileExists(atPath: out.path) { self.finish(game: game, ipa: out, log: log, resultFile: rf) }
+            else if !self.saveLog && err == nil && rc == 0 { try? self.fm.removeItem(at: log) }
             self.scan()
         }
     }
 
-    private func add(_ s: String, red: Bool = false) {
+    // 收尾：放游戏图标、文件夹改成游戏名、日志、打开分享（同电脑端的「收尾」）
+    private func finish(game: URL, ipa: URL, log: URL, resultFile: URL) {
+        var name = "", icon = ""
+        if let d = try? Data(contentsOf: resultFile), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] { name = o["name"] ?? ""; icon = o["icon"] ?? "" }
+        var folder = game, ipa = ipa
+        if copyIcon, !icon.isEmpty {
+            let dst = folder.appendingPathComponent("icon.jpg"); try? fm.removeItem(at: dst); try? fm.copyItem(atPath: icon, toPath: dst.path)
+        }
+        if !saveLog { try? fm.removeItem(at: log) }
+        let clean = cleanName(name)
+        if renameFolder, let clean, clean != folder.lastPathComponent {
+            let nd = docs.appendingPathComponent(clean)
+            if !fm.fileExists(atPath: nd.path), (try? fm.moveItem(at: folder, to: nd)) != nil {
+                add("文件夹改成游戏名：\(clean)")
+                if ipa.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL { ipa = nd.appendingPathComponent(ipa.lastPathComponent) }
+                folder = nd
+            } else { add("没有改文件夹名：已经有一个叫「\(clean)」的文件夹") }
+        }
+        if renameFolder, let clean {
+            let ni = ipa.deletingLastPathComponent().appendingPathComponent(clean + ".ipa")
+            if ni != ipa, !fm.fileExists(atPath: ni.path), (try? fm.moveItem(at: ipa, to: ni)) != nil { ipa = ni }
+        }
+        result = "完成：\(ipa.lastPathComponent)"
+        if openShare { shareIPA = ipa }
+    }
+
+    func add(_ s: String, red: Bool = false) {
         nLines += 1; lines.append(LogLine(id: nLines, text: s, red: red || s.contains("[RED]") || s.contains("FAIL")))
         if lines.count > 400 { lines.removeFirst(lines.count - 400) }
     }
@@ -159,7 +234,7 @@ final class Model: ObservableObject {
                 add((o["msg"] as? String) ?? "")
             case "app_done":
                 let rc = (o["rc"] as? Int) ?? -1
-                result = rc == 0 ? "完成" : "失败（\(rc)），详见日志"
+                result = rc == 0 ? "完成" : "失败（\(rc)），原因见日志" + (lines.contains { $0.text.contains("Hash") || $0.text.contains("damaged") } ? "；文件有损坏时可打开「允许损坏文件」" : "")
             default:
                 if let s = o["msg"] as? String { add(s) } else if let s = o["step"] as? String { step = s }
             }
@@ -179,7 +254,45 @@ final class Model: ObservableObject {
         }
         scan()
     }
+
+    // ---- 游戏信息（同电脑端选好游戏后显示的：位置、游戏、游戏 ID、平台、文件、空间、配置）
+    struct Info { var tid: String?; var name: String?; var files: [String]; var size: Int64; var profile: Bool }
+    func describe(_ game: URL) -> Info {
+        let fs = list(game).filter { gameExts.contains($0.pathExtension.lowercased()) }
+        let size = fs.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        var tid: String? = list(game).map(\.lastPathComponent).first { $0.hasSuffix("_build") && titleIDs(in: String($0.prefix(16))).first?.count == 16 }.map { String($0.prefix(16)).uppercased() }
+        if tid == nil {
+            let ids = Set(fs.flatMap { titleIDs(in: $0.lastPathComponent) }).sorted()
+            tid = ids.first { $0.hasSuffix("000") } ?? ids.first
+        }
+        var name: String?, profile = false
+        if let tid {
+            let g = Bundle.main.bundleURL.appendingPathComponent("rt/s2/nxnative/dm/games/\(tid)/game.tsv")
+            if let t = try? String(contentsOf: g, encoding: .utf8) {
+                profile = true
+                name = t.split(separator: "\n").first { $0.hasPrefix("name\t") }.map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
+            }
+        }
+        return Info(tid: tid, name: name, files: fs.map(\.lastPathComponent).sorted(), size: size, profile: profile)
+    }
 }
+
+let gameExts: Set<String> = ["nsp"]   // 手机上的引擎只认 NSP（XCI / NSZ / XCZ / NUP 要等换成 NX2Apple 引擎）
+
+func titleIDs(in s: String) -> [String] {
+    let re = try! NSRegularExpression(pattern: "(?<![0-9A-Fa-f])(0[14][0-9A-Fa-f]{14})(?![0-9A-Fa-f])")
+    return re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { Range($0.range(at: 1), in: s).map { s[$0].uppercased() } }
+}
+
+func cleanName(_ s: String) -> String? {   // 同电脑端 clean_name：去掉不能做文件名的字符和末尾的 _v1.2.3
+    var t = String(s.map { "<>:\"/\\|?*".contains($0) || $0.asciiValue.map { $0 < 32 } == true ? "_" : $0 }).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+    if let r = t.range(of: #"_v\d+(\.\d+)*$"#, options: .regularExpression) { t.removeSubrange(r) }
+    return t.isEmpty ? nil : t
+}
+
+// 电脑端的语言列表（core.LANGS）
+let gameLanguages = [("zh-Hans", "简体中文"), ("zh-Hant", "繁體中文"), ("ja", "日本語"), ("en-US", "English (US)"), ("en-GB", "English (UK)"),
+                     ("ko", "한국어"), ("fr", "Français"), ("de", "Deutsch"), ("es", "Español"), ("it", "Italiano")]
 
 struct ContentView: View {
     @EnvironmentObject var m: Model
@@ -189,28 +302,27 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("准备") {
+                Section {
                     Label(m.keysOK ? "已找到 prod.keys" : "缺少 prod.keys：点下面的按钮打开本 App 的文件夹，放进去",
                           systemImage: m.keysOK ? "checkmark.circle" : "exclamationmark.triangle").foregroundStyle(m.keysOK ? Color.primary : Color.red)
-                    if !m.free.isEmpty { Text("可用空间：\(m.free)（一个游戏大约要 NSP 大小的 3 倍）").font(.footnote) }
                     Button { m.openInFiles() } label: { Label("打开本 App 的文件夹", systemImage: "folder") }
-                }
-                Section {
-                    NavigationLink { SettingsView().environmentObject(m) } label: {
-                        HStack {
-                            Label("转换设置", systemImage: "gearshape")
-                            Spacer()
-                            Text(m.launcher ? "先进启动器" : "直接进游戏").font(.footnote).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                Section {
                     if m.games.isEmpty { Text("还没有游戏。把 NSP 放进本 App 的文件夹（每个游戏一个文件夹，更新和 DLC 放在一起），再下拉刷新。").font(.footnote) }
                     ForEach(m.games, id: \.self) { g in
                         Button { picked = g } label: { Label(g.lastPathComponent, systemImage: "gamecontroller") }
                             .disabled(m.running || !m.keysOK)
                     }
-                } header: { Text("游戏（点一下开始转换）") }
+                } header: { Text("游戏") } footer: {
+                    if !m.free.isEmpty { Text("剩余空间：\(m.free)（一个游戏大约要 NSP 大小的 3 倍）") }
+                }
+                Section {
+                    NavigationLink { SettingsView().environmentObject(m) } label: {
+                        HStack {
+                            Label("移植设置", systemImage: "gearshape")
+                            Spacer()
+                            Text(m.ipaDirect ? "直接进游戏" : "先进启动器").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                } footer: { Text("iOS · IPA 和 通用与步骤，选项同电脑端，会记住。") }
                 if m.running || !m.lines.isEmpty || !m.result.isEmpty {
                     Section("进度") {
                         if m.running { HStack { ProgressView(); Text(m.stage).bold() } } else if !m.result.isEmpty { Text(m.result).bold() }
@@ -221,7 +333,7 @@ struct ContentView: View {
                         }
                     }
                 }
-                Section("已生成的 IPA（分享给签名工具安装）") {
+                Section("做好的 IPA（分享给签名工具安装）") {
                     if m.ipas.isEmpty { Text("还没有").font(.footnote) }
                     ForEach(m.ipas, id: \.self) { u in
                         ShareLink(item: u) { Label(u.lastPathComponent, systemImage: "square.and.arrow.up") }
@@ -232,7 +344,7 @@ struct ContentView: View {
                     Button("删除工作文件（解包和中间产物）", role: .destructive) { confirmClean = true }.disabled(m.running)
                 }
             }
-            .navigationTitle("Switch → iPhone")
+            .navigationTitle("Switch 移植工具")
             .refreshable { m.scan() }
             .confirmationDialog("删除各游戏文件夹里的 _build 工作文件夹？NSP 和已生成的 IPA 不受影响；再次转换同一个游戏会从头解包。", isPresented: $confirmClean, titleVisibility: .visible) {
                 Button("删除", role: .destructive) { m.cleanup() }
@@ -240,59 +352,81 @@ struct ContentView: View {
         }
         .onAppear { m.scan() }
         .sheet(item: $picked) { g in StartView(game: g).environmentObject(m) }
+        .sheet(item: $m.shareIPA) { u in ShareSheet(items: [u]) }
     }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
 extension URL: @retroactive Identifiable { public var id: String { absoluteString } }
 
-let gameLanguages = [("", "自动（英语，游戏没有英语时用它的第一种语言）"), ("zh-Hans", "简体中文"), ("zh-Hant", "繁体中文"), ("ja", "日语"), ("ko", "韩语"),
-                     ("en-US", "英语（美国）"), ("en-GB", "英语（英国）"), ("fr", "法语"), ("fr-CA", "法语（加拿大）"), ("de", "德语"), ("it", "意大利语"),
-                     ("es", "西班牙语"), ("es-419", "西班牙语（拉丁美洲）"), ("nl", "荷兰语"), ("pt", "葡萄牙语"), ("pt-BR", "葡萄牙语（巴西）"), ("ru", "俄语")]
+// 电脑端有、手机上的引擎（nxnative）还没有的选项：灰着显示，换成 NX2Apple 引擎后打开
+struct Pending: View {
+    let title: String; let value: String?
+    init(_ title: String, _ value: String? = nil) { self.title = title; self.value = value }
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value ?? "需要 NX2Apple 引擎").font(.footnote)
+        }.foregroundStyle(.secondary)
+    }
+}
 
-// 全局转换设置：对应电脑端脚本的 LANGUAGE、SHOW_FPS、KEEP_EXTRACTED、--allow-damaged、DM_ENV_FILE，另加“打开游戏时是否先显示启动器”
 struct SettingsView: View {
     @EnvironmentObject var m: Model
     var body: some View {
         Form {
             Section {
-                Picker("打开游戏时", selection: $m.launcher) {
-                    Text("先进启动器设置").tag(true)
-                    Text("直接进游戏").tag(false)
-                }
-                if !m.launcher {
-                    Picker("帧率", selection: $m.fps) { Text("游戏默认").tag(""); Text("30 fps").tag("30"); Text("60 fps").tag("60") }
-                    Picker("主机模式", selection: $m.opmode) { Text("游戏默认").tag(""); Text("底座（TV）").tag("1"); Text("掌机").tag("0") }
-                }
-            } header: { Text("启动") } footer: {
-                Text(m.launcher ? "游戏打开时先显示设置页（帧率、画面比例、主机模式、语言、震动等），点开始再进游戏；选择会被记住。"
-                                : "游戏打开后直接开始，不显示设置页。以后想要回设置页：在“文件”App 里该游戏 App 的文件夹放一个 env.txt，写一行 DM_LAUNCHER=1。")
-            }
-            Section("游戏") {
-                Picker("游戏语言", selection: $m.lang) { ForEach(gameLanguages, id: \.0) { Text($0.1).tag($0.0) } }
-                Toggle("显示帧率（左上角）", isOn: $m.showFPS)
-            }
-            Section {
-                Toggle("保留解包文件", isOn: $m.keepExtracted)
-                Toggle("允许损坏的 NSP", isOn: $m.allowDamaged)
-            } header: { Text("转换") } footer: {
-                Text("保留解包文件：下次转换同一游戏更快，但占用和游戏一样大的空间。允许损坏的 NSP：校验失败的文件照原样写入并继续，游戏可能出错。")
+                Toggle("打开 App 直接进游戏（不显示启动器设置页面）", isOn: $m.ipaDirect)
+                Pending("游戏数据", "打进 IPA")
+                Pending("开启游戏内菜单按钮")
+                Pending("菜单按钮")
+                Pending("菜单语言")
+                Pending("BC 贴图用 CPU 解码（A14 等老设备）")
+                Toggle("显示帧率", isOn: $m.showFPS)
+                Pending("体感（陀螺仪）")
+                Pending("着色器库拆成小文件（AltServer 用）")
+                Pending("下载公开金手指并打进去")
+                Toggle("做完打开分享（交给签名工具，例如万能签）", isOn: $m.openShare)
+            } header: { Text("iOS · IPA") } footer: {
+                Text((m.ipaDirect ? "点开 App 就开始游戏，用上次的选择或游戏默认设置（DM_LAUNCHER=0）。以后想要设置页：在该游戏 App 的文件夹放 env.txt，写一行 DM_LAUNCHER=1。"
+                                  : "先显示启动器设置页面，可以调帧率、主机模式、渲染倍率、震动等，再点开始。")
+                     + "\n灰色的几项电脑端有，手机上的转换引擎还没有，正在换成电脑端用的 NX2Apple 引擎，换好一项打开一项。应用名和 Bundle ID 在点游戏后填写。")
             }
             Section {
-                TextEditor(text: $m.extraEnv).font(.system(.footnote, design: .monospaced)).frame(minHeight: 90)
+                Picker("游戏语言", selection: $m.lang) { ForEach(gameLanguages, id: \.0) { Text("\($0.1)  (\($0.0))").tag($0.0) } }
+                Toggle("不支持时自动换繁体中文，再不行用默认", isOn: $m.langFallback)
+                Toggle("允许损坏文件（强行打包，可能闪退）", isOn: $m.allowDamaged)
+                Pending("打 A14 补丁（NX2Apple 引擎）")
+                Toggle("单个游戏文件：新建文件夹并移进去", isOn: $m.makeFolder)
+                Toggle("放游戏图标（icon.jpg）", isOn: $m.copyIcon)
+                Toggle("文件夹改成游戏名", isOn: $m.renameFolder)
+                Toggle("把日志存进游戏文件夹（打包日志.txt）", isOn: $m.saveLog)
+                Picker("保存位置", selection: $m.outInGame) {
+                    Text("App 文件夹最上层").tag(false)
+                    Text("游戏文件夹里（游戏本体旁边）").tag(true)
+                }
+            } header: { Text("通用与步骤") } footer: {
+                Text("文件夹改成游戏名：读游戏自带的名字，简体 → 繁体 → 英文 → 日文；做好的 IPA 也用这个名字。")
+            }
+            Section {
+                Toggle("保留解包文件（下次转换同一游戏更快）", isOn: $m.keepExtracted)
+                TextEditor(text: $m.extraEnv).font(.system(.footnote, design: .monospaced)).frame(minHeight: 70)
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
-            } header: { Text("额外环境开关（高级）") } footer: {
-                Text("一行一个 KEY=VALUE，# 开头为注释，写进游戏 IPA 的 dm/env.txt（同电脑端的 --env-file）。不清楚用途请留空。")
-            }
-            Section("将写入游戏的开关") {
-                let e = m.envLines()
-                Text(e.isEmpty ? "（无）" : e.joined(separator: "\n")).font(.system(.caption, design: .monospaced))
+            } header: { Text("高级") } footer: {
+                Text("文本框：额外的环境开关，一行一个 KEY=VALUE，写进游戏的 dm/env.txt（同电脑端的 --env-file）。不清楚用途请留空。")
             }
         }
-        .navigationTitle("转换设置")
+        .navigationTitle("移植设置")
     }
 }
 
-// 点游戏后：本次转换的选项（对应 --app-name、--bundle-id、-p），然后开始
+// 点游戏后：游戏信息、应用名、Bundle ID（同电脑端），再开始
 struct StartView: View {
     @EnvironmentObject var m: Model
     @Environment(\.dismiss) private var dismiss
@@ -300,32 +434,47 @@ struct StartView: View {
     @State private var name = ""
     @State private var bundleID = ""
     @State private var package = ""
+    @State private var info: Model.Info?
     var body: some View {
         NavigationStack {
             Form {
+                if let i = info {
+                    Section("游戏") {
+                        row("位置", game.lastPathComponent)
+                        row("游戏", i.name ?? "—")
+                        row("游戏 ID", i.tid ?? "没认出来（文件名里没有游戏 ID，转换时会从 NSP 里读）")
+                        row("平台", i.tid?.hasPrefix("04") == true ? "Switch 2" : "Switch")
+                        row("文件", i.files.joined(separator: "\n"))
+                        row("空间", "游戏 \(ByteCountFormatter.string(fromByteCount: i.size, countStyle: .file))，剩余 \(m.free)" +
+                            ((m.freeSpace() ?? .max) < i.size * 3 ? "（可能不够，建议至少剩游戏大小的 3 倍）" : ""))
+                        row("配置", i.profile ? "有" : "没有（会先自动生成临时配置，可能进不了游戏）")
+                    }
+                }
                 Section {
-                    TextField("留空 = 游戏自己的名字", text: $name)
-                } header: { Text("主屏幕上的名字") }
+                    TextField("默认：游戏名", text: $name)
+                    TextField("默认：org.nxnative.<游戏 ID>", text: $bundleID).autocorrectionDisabled().textInputAutocapitalization(.never)
+                } header: { Text("应用名 / Bundle ID") } footer: { Text("同一个游戏用同一个 Bundle ID 才能覆盖安装、保留存档。") }
                 Section {
-                    TextField("留空 = org.nxnative.<游戏 ID>", text: $bundleID).autocorrectionDisabled().textInputAutocapitalization(.never)
-                } header: { Text("Bundle ID") } footer: { Text("同一个游戏用同一个 ID 才能覆盖安装、保留存档。") }
-                Section {
-                    TextField("留空 = 文件夹里最新的版本，例如 v327680、v0", text: $package).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    TextField("默认：文件夹里最新的版本，例如 v327680、v0", text: $package).autocorrectionDisabled().textInputAutocapitalization(.never)
                 } header: { Text("打包的版本") }
-                Section("当前设置") {
-                    Text("打开游戏时：\(m.launcher ? "先进启动器设置" : "直接进游戏")")
-                    Text("语言：\(gameLanguages.first { $0.0 == m.lang }?.1 ?? m.lang)")
-                    Text("显示帧率：\(m.showFPS ? "开" : "关")；保留解包文件：\(m.keepExtracted ? "开" : "关")")
+                Section("将这样做") {
+                    Text("打开 App 时：\(m.ipaDirect ? "直接进游戏" : "先显示启动器设置")；显示帧率：\(m.showFPS ? "开" : "关")")
+                    Text("游戏语言：\(gameLanguages.first { $0.0 == m.lang }?.1 ?? m.lang)\(m.langFallback ? "（不支持时换繁体中文 / 默认）" : "")")
+                    Text("IPA 放在：\(m.outInGame ? "游戏文件夹里" : "App 文件夹最上层")\(m.openShare ? "；做完打开分享" : "")")
                 }.font(.footnote)
             }
             .navigationTitle(game.lastPathComponent)
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { info = m.describe(game) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("开始转换") { m.start(game, name: name, bundleID: bundleID, package: package); dismiss() }.disabled(m.running || !m.keysOK)
+                    Button("开始") { m.start(game, name: name, bundleID: bundleID, package: package); dismiss() }.disabled(m.running || !m.keysOK)
                 }
             }
         }
+    }
+    func row(_ k: String, _ v: String) -> some View {
+        HStack(alignment: .top) { Text(k).foregroundStyle(.secondary).frame(width: 64, alignment: .leading); Text(v).textSelection(.enabled) }.font(.footnote)
     }
 }

@@ -1,5 +1,5 @@
 # The converter app's entry (Sources/PyRunner.m runs `nxios.app.run()` with NXAPP_JOB = a JSON file):
-#   {"bundle", "rt", "nsp_dir", "keys", "out", "lang", "log"}
+#   {"bundle", "rt", "nsp_dir", "keys", "out", "lang", "log", "args"}   args: the NSP script's other options (--show-fps, --app-name, --env-file, ...), from the app's settings
 # All output (the NSP script's JSON progress events and the tools' text) goes to the job's log file, which the app's screen follows.
 # The runtime folder rt (nxnative: written to while converting) is copied out of the read-only app bundle when the bundle's copy changed.
 import ctypes, json, os, shutil, sys, traceback
@@ -34,7 +34,7 @@ def _run(job):
     dylibs = {'nx_extract': _entry(tools, 'nx_extract_run'), 'dmsh_xlate': _entry(tools, 'dmsh_xlate_run'), 'spirv-cross': _entry(spvc, 'nx_spirv_cross_run')}
     from nxios import ipa
     ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
-    try: return ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None) or 0
+    try: return ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, [str(a) for a in job.get('args') or ()]) or 0
     except SystemExit as e: return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
 
 

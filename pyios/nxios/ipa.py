@@ -42,6 +42,12 @@ def setup(rt, dylibs=None):
         return keep
     dmsh_chain.check_tools = check_tools
     os.environ.setdefault('TMPDIR', str(RT / 'tmp')); (RT / 'tmp').mkdir(exist_ok=True)
+    if os.name == 'nt':   # a Windows test bed: the tools look up Apple's clonefile in the process (ctypes.CDLL(None)), which Windows cannot open; they fall back to a copy without it
+        import ctypes
+        real = ctypes.CDLL
+        class _NoSymbols:
+            def __getattr__(self, n): raise AttributeError(n)
+        ctypes.CDLL = lambda name, *a, **k: _NoSymbols() if name is None else real(name, *a, **k)
 
 
 def build(nsp_dir, keys, out_ipa, language=None, extra=()):

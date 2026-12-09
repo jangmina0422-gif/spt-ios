@@ -5,6 +5,8 @@
 # Outputs go to the private repository's release build-native (the Actions artifact storage is full)
 name: native-ios
 on: workflow_dispatch
+permissions:
+  contents: write
 env:
   SPVC_TAG: vulkan-sdk-1.4.363.0
   SPVC_COMMIT: f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7
@@ -32,7 +34,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd out-ios && zip -q ../nxtools-ios.zip nxtools.dylib && cd ..
-          gh release view build-native >/dev/null 2>&1 || gh release create build-native --title native --notes 'nxtools / nxspirv (iOS arm64)'
+          gh release view build-native >/dev/null 2>&1 || gh release create build-native --title native --notes 'nxtools / nxspirv (iOS arm64)' || true
           gh release upload build-native nxtools-ios.zip --clobber
 
   nxspirv:
@@ -70,16 +72,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           zip -q nxspirv-ios.zip nxspirv.dylib
-          gh release view build-native >/dev/null 2>&1 || gh release create build-native --title native --notes 'nxtools / nxspirv (iOS arm64)'
+          gh release view build-native >/dev/null 2>&1 || gh release create build-native --title native --notes 'nxtools / nxspirv (iOS arm64)' || true
           gh release upload build-native nxspirv-ios.zip --clobber
 
   host-check:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: 用 Xcode 编 Mac 版宿主（含着色器源码加载的改动）
         run: |
+          ls -d /Applications/Xcode*.app; X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version
           cd upstream/nxnative/dm/host
           make -j5 GAME=0100346017304000 dmhost > ../../../../host.log 2>&1 || { grep -E "error" ../../../../host.log | head -30; exit 1; }
           ls -la dmhost; grep -c warning ../../../../host.log || true

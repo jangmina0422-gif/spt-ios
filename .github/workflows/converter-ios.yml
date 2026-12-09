@@ -1,0 +1,59 @@
+# The iPhone converter app (unsigned IPA; the user's own signing tool signs and installs it): the SwiftUI app (app/) with everything it runs inside:
+# Python (build-python-ios), nxtools / nxspirv (build-native), nxcc (build-nxcc), the host kit (build-hostkit), nxios (pyios/nxios) and nxnative (upstream/nxnative).
+# No keys and no game files are in it: the user puts prod.keys and the NSPs into the app's folder on the phone.
+name: converter-ios
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  app:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 26
+        run: X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version
+      - name: 下载组件（私有 Release）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dl && cd dl
+          gh release download build-python-ios -p python-ios.tar.gz
+          gh release download build-native -p 'nx*-ios.zip'
+          gh release download build-nxcc -p nxcc.dylib
+          gh release download build-hostkit -p hostkit-ios.tar.gz
+          tar -xzf python-ios.tar.gz; unzip -qo nxtools-ios.zip; unzip -qo nxspirv-ios.zip; tar -xzf hostkit-ios.tar.gz
+          ls; nm -gU nxtools.dylib | grep _run; nm -gU nxspirv.dylib | grep _run; nm -gU nxcc.dylib | grep nxcc_
+      - name: 编 App
+        run: |
+          brew install xcodegen > /dev/null 2>&1; xcodegen --version
+          cd app && mkdir -p Frameworks && cp -R ../dl/py-ios/Python.framework Frameworks/
+          xcodegen generate
+          xcodebuild -project SPTConvert.xcodeproj -scheme SPTConvert -configuration Release -destination 'generic/platform=iOS' -derivedDataPath dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build > build.log 2>&1 || { grep -E "error|warning: .*Python" build.log | head -40; exit 1; }
+          grep -c warning build.log || true
+      - name: 装进 App
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'pyios'); from nxios import host; b = host.check_sources('dl/kit', 'upstream/nxnative/dm'); print('host kit / dm:', b or 'same version'); sys.exit(1 if b else 0)"
+          APP=app/dd/Build/Products/Release-iphoneos/SPTConvert.app
+          mkdir -p $APP/Frameworks
+          cp -R dl/py-ios/Python.framework $APP/Frameworks/ && rm -rf $APP/Frameworks/Python.framework/Headers
+          cp dl/nxtools.dylib dl/nxspirv.dylib dl/nxcc.dylib $APP/Frameworks/
+          mkdir -p $APP/python/lib && cp -R dl/py-ios/lib/python3.14 $APP/python/lib/
+          (cd $APP/python/lib/python3.14 && rm -rf test idlelib tkinter turtledemo turtle.py ensurepip pydoc_data config-3.14-* site-packages)
+          cp -R dl/site-packages $APP/python/site-packages
+          mkdir -p $APP/pyios && cp -R pyios/nxios $APP/pyios/
+          mkdir -p $APP/rt/s2 && cp -R upstream/nxnative $APP/rt/s2/ && echo "$GITHUB_SHA" > $APP/rt/VERSION
+          cp -R dl/kit $APP/hostkit
+          find $APP -name __pycache__ -prune -exec rm -rf {} +
+          python3 tools/frameworkify.py $APP
+          test -z "$(find $APP -name '*.so' -not -path '*/Frameworks/*')" && echo "no loose .so left"
+          test -z "$(find $APP -iname '*.keys')" && echo "no keys in the app"
+          du -sh $APP; du -sh $APP/* | sort -h | tail -8; ls $APP/Frameworks | wc -l
+          mkdir Payload && cp -R $APP Payload/ && zip -qry SPTConvert.ipa Payload && ls -la SPTConvert.ipa
+      - name: 上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create build-converter --prerelease --title "iPhone converter app (unsigned)" --notes "未签名，用自己的签名工具安装" || true
+          gh release upload build-converter SPTConvert.ipa --clobber

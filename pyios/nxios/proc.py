@@ -250,6 +250,15 @@ def install(bin_dir=None):
     ROOT.env = dict(os.environ); ROOT.argv = list(sys.argv)
     sys.stdout, sys.stderr = _Stream('out', sys.stdout), _Stream('err', sys.stderr)
     sys.argv = _Argv()
+    # A script that assigns sys.argv (own_compilers.py: sys.argv = [dmsh_build.py, ...] before running it in its own process) would put a plain list there for every
+    # process, and the next script would read the wrong arguments (c1_guard.py got dmsh_build's): assignments go to the running process; reads get the proxy.
+    # C code reads the module dict, which keeps the proxy.
+    class _Sys(type(sys)):
+        @property
+        def argv(self): return self.__dict__['argv']
+        @argv.setter
+        def argv(self, v): current().argv = list(v)
+    sys.__class__ = _Sys
     os.environ = _Environ()
     subprocess.Popen = Popen
     from . import pools; pools.install()

@@ -92,6 +92,11 @@ def _native(name):
     def h(p):
         kind, target = NATIVE.get(name, (None, None))
         if kind is None: _err(p, f'nxios: {name} is not configured'); return 127
+        if kind == 'call':   # a test bed: a Python stand-in, target(argv, cwd) → (rc, stdout bytes, stderr bytes)
+            rc, o, e = target([name, *p.argv[1:]], p.cwd)
+            if o: (p.out or sys.__stdout__).write(o.decode('utf-8', 'replace'))
+            if e: (p.err or sys.__stderr__).write(e.decode('utf-8', 'replace'))
+            return rc
         if kind == 'exec':   # a test bed: the real executable, its output copied to this process's streams
             r = subprocess.REAL_RUN([target, *p.argv[1:]], env=p.env, cwd=p.cwd, capture_output=True)
             if r.stdout: (p.out or sys.__stdout__).write(r.stdout.decode('utf-8', 'replace'))

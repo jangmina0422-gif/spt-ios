@@ -1,0 +1,36 @@
+# The converter app (xcodegen). The workflow converter-ios.yml puts Python.framework in Frameworks/ before generating, and after the build copies into the app:
+# Frameworks/ (Python.framework, nxtools.dylib, nxspirv.dylib, nxcc.dylib), python/ (stdlib + site-packages), pyios/ (nxios), rt/ (nxnative), hostkit/
+name: SPTConvert
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  SPTConvert:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Gen/Info.plist
+      properties:
+        CFBundleDisplayName: Switch 转换
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true            # Documents (NSPs, prod.keys, IPAs) in the Files app
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIApplicationSupportsIndirectInputEvents: true
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: local.spt.converter
+      PRODUCT_NAME: SPTConvert
+      MARKETING_VERSION: "0.1"
+      CURRENT_PROJECT_VERSION: "1"
+      SWIFT_VERSION: "5.0"
+      SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge.h
+      CLANG_ENABLE_OBJC_ARC: YES
+      FRAMEWORK_SEARCH_PATHS: $(PROJECT_DIR)/Frameworks
+      OTHER_LDFLAGS: -framework Python
+      LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
+      TARGETED_DEVICE_FAMILY: "1,2"
+      ENABLE_USER_SCRIPT_SANDBOXING: NO

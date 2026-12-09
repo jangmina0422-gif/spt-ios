@@ -1,0 +1,11 @@
+static void vk_live_add(void *p, void (*dtor)(void *));
+static int vk_live_del(void *p);
+static void dtor_mem(void *p);
+static void dtor_bview(void *p);
+static void dtor_img(void *p);
+static void dtor_iview(void *p);
+static void dtor_samp(void *p);
+static void dtor_shmod(void *p);
+static void dtor_dsl(void *p);
+static void dtor_pipe(void *p);
+static void dtor_swap(void *p);

@@ -6,32 +6,40 @@
 #include <stdatomic.h>
 
 // ---------- Side table ----------
+// Guest object -> host state, linear probing with backward-shift deletion: no deleted markers, so every key sits once in the run of
+// occupied slots from its home slot, and an empty slot ends every search (t_objmap). Keys are guest pointers, never NULL.
 #define OM_SIZE (1u << 18)
+#define OM_MASK (OM_SIZE - 1)
 static struct { const void *k; void *v; } g_om[OM_SIZE];
 static pthread_mutex_t g_om_lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned om_h(const void *k) { uint64_t x = (uint64_t)k; x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ull; return (unsigned)(x >> 40) & (OM_SIZE - 1); }
+static unsigned om_h(const void *k) { uint64_t x = (uint64_t)k; x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ull; return (unsigned)(x >> 40) & OM_MASK; }
+// The key's slot, or the empty slot that ends its run. Called with g_om_lock held
+static unsigned om_find(const void *k) {
+    unsigned i = om_h(k);
+    while (g_om[i].k && g_om[i].k != k) i = (i + 1) & OM_MASK;
+    return i;
+}
 void *objmap_get(const void *k) {
     pthread_mutex_lock(&g_om_lock);
-    void *r = NULL;
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1)) {
-        if (g_om[i].k == k) { r = g_om[i].v; break; }
-        if (!g_om[i].k) break;
-    }
+    void *r = g_om[om_find(k)].v;   // an empty slot holds NULL
     pthread_mutex_unlock(&g_om_lock);
     return r;
 }
 void objmap_put(const void *k, void *v) {
     pthread_mutex_lock(&g_om_lock);
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1))
-        if (g_om[i].k == k || !g_om[i].k || g_om[i].k == (void *)1) { g_om[i].k = k; g_om[i].v = v; break; }
+    unsigned i = om_find(k);
+    g_om[i].k = k; g_om[i].v = v;
     pthread_mutex_unlock(&g_om_lock);
 }
 void *objmap_del(const void *k) {
     pthread_mutex_lock(&g_om_lock);
-    void *r = NULL;
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1)) {
-        if (g_om[i].k == k) { r = g_om[i].v; g_om[i].k = (void *)1; g_om[i].v = NULL; break; }
-        if (!g_om[i].k) break;
+    unsigned i = om_find(k);
+    void *r = g_om[i].v;
+    if (g_om[i].k) {
+        // Close the hole: each later entry of the run whose home slot is not after the hole (cyclically) moves back into it
+        for (unsigned j = (i + 1) & OM_MASK; g_om[j].k; j = (j + 1) & OM_MASK)
+            if (((j - om_h(g_om[j].k)) & OM_MASK) >= ((j - i) & OM_MASK)) { g_om[i] = g_om[j]; i = j; }
+        g_om[i].k = NULL; g_om[i].v = NULL;
     }
     pthread_mutex_unlock(&g_om_lock);
     return r;
@@ -54,44 +62,92 @@ static int detclock_cfg(void) {
 }
 static uint64_t wall_guest_ns(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
 uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
-// The system counter on the guest clock, at the rate the game's SDK converts it with: the Switch 2's SDK uses 31.25 MHz (32 ns a tick), the Switch's 19.2 MHz. Served at
-// 19.2 MHz, a Switch 2 game measured every span 1.63 times too short: Donkey Kong Bananza's frame-rate controller compares GPU timestamps with tick stamps and held 20 fps
+int guest_clock_pinned(void) { return atomic_load(&g_gdet_on) || atomic_load(&g_gfz); }
+int guest_clock_frozen(void) { return atomic_load(&g_gfz); }
+uint64_t guest_ns_at_host_time(uint64_t host_ns) {
+    if (atomic_load(&g_gdet_on)) return atomic_load(&g_gdet);
+    if (atomic_load(&g_gfz)) return atomic_load(&g_gfrozen);
+    uint64_t lag = atomic_load(&g_glag);
+    return host_ns >= lag ? host_ns - lag : 0;
+}
+// The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
+// (nn::os::GetSystemTickFrequency answers 0x1dcd650, sdk 20.5.19 Ounce). Read at 19.2 MHz, every tick span a Switch 2 game measured came out 1.63 times too short, and the
+// same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
 uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
+__attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in hle_cheats.c; standalone tests linking hle_os.c without cheats stay no-ops
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 void dm_guest_frame_tick(void) {
     crash_watch_frame();
     atomic_fetch_add(&g_guest_frame, 1);
+    dm_cheats_present();   // apply enabled cheats once per presented guest frame across NVN, Vulkan, and OpenGL
     if (!detclock_cfg()) return;
     if (!atomic_load(&g_gdet_on)) {
         atomic_store(&g_gdet, wall_guest_ns()); atomic_store(&g_gdet_on, 1);
         LOG("DM_DETCLOCK: from the first present on, the guest clock advances by presents, step %llu ns", (unsigned long long)g_gdet_step); return;
     }
-    if (!atomic_load(&g_gfz)) { atomic_fetch_add(&g_gdet, g_gdet_step); dm_guest_clock_advanced(); }
+    if (!atomic_load(&g_gfz)) atomic_fetch_add(&g_gdet, g_gdet_step);
 }
 static void guest_clock_freeze_apply(int on) {
     if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
     else if (!on && atomic_load(&g_gfz)) { atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
 }
-// Freezing has several unrelated reasons (0 freeze tick for testing / loading screen, 1 App in background, 2 system keyboard up): freeze if any holds, release only when all are lifted --
-// otherwise "switch to background and back while the keyboard is up" would be released early by the unfreeze on returning to foreground
+// Freezing has several reasons (0 testing, 1 app in background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 AlwaysSuspend applet, 6 Mac focus pause):
+// freeze if any holds, release only when all are lifted -- otherwise "switch to background and back while the keyboard is up" or "archive init finishes inside the prepare step"
+// would release the clock early
 static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
 // A suspended application does not run: Horizon suspends the whole process out of focus, iOS suspends a background app. The host freezes the guest clock in the background but its
 // guest threads go on until they block, so a guest reading the clock twice there saw no time pass. Super Mario Galaxy 2's frame pacing (main+0x5926a8) took the interval between two
-// frames as its period, got 0, and the next frame's loop that steps by it (main+0x9abd0) never ended. Guest reads of the system counter (the cntpct gate, svc GetSystemTick) wait while
-// the app is in the background (reason 1); host work (dm_host_work: inside a submit or present, which the graphics suspend waits for) reads the frozen clock, as do the other reasons
-static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic int g_gfz_bg;
-void guest_clock_read_wait(void) {
-    if (!atomic_load(&g_gfz_bg) || atomic_load(&dm_host_work)) return;
+// frames as its period, got 0, and the next frame's loop that steps by it (main+0x9abd0) never ended. The same stall on the render thread during the host's first-submission prepare
+// step or pipeline archive open (reasons 3 and 4: seconds on a slow disk or cold prebuild) let Vanillaware's main thread skip hundreds of frames and advance into texture teardown
+// before frame 1 finished (13 Sentinels: Aegis Rim, SIGSEGV at main+0x309128 / +0x309e28). Guest reads of the system counter (the cntpct gate, svc GetSystemTick) wait while any
+// GFZ_WAIT_MASK reason holds. Graphics host work can read the frozen clock during lifecycle and prepare waits so the graphics drain can finish.
+enum {
+    GFZ_APPLET = 1u << DM_CLOCK_APPLET,
+    GFZ_MAC_FOCUS = 1u << DM_CLOCK_MAC_FOCUS,
+    GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS,
+    GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_PARK_MASK,
+};
+static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic unsigned g_gfz_wait;
+__attribute__((weak)) int dm_teardown_is_parking(void) { return 0; }
+__attribute__((weak)) void dm_teardown_check_current_thread(void) {}
+static void guest_wait_for(unsigned mask) {
+    if (dm_teardown_is_parking()) { dm_teardown_check_current_thread(); return; }
     pthread_mutex_lock(&g_gfz_mu);
-    while (g_gfz_reasons & 2u) pthread_cond_wait(&g_gfz_cv, &g_gfz_mu);
+    while ((g_gfz_reasons & mask) && !dm_teardown_is_parking()) pthread_cond_wait(&g_gfz_cv, &g_gfz_mu);
     pthread_mutex_unlock(&g_gfz_mu);
+    if (dm_teardown_is_parking()) dm_teardown_check_current_thread();
+}
+// Each read also counts on the reading thread: a run of yields whose passes read the clock is a wait for a time, which the yield back-off sleeps from its start (hle_thread.c thr_yield)
+__thread uint64_t dm_clock_reads;
+void guest_clock_read_wait(void) {
+    dm_clock_reads++;
+    if (dm_teardown_is_parking()) { dm_teardown_check_current_thread(); return; }
+    if (!atomic_load(&g_gfz_wait)) return;
+    guest_wait_for(atomic_load(&dm_host_work) ? GFZ_APPLET : GFZ_WAIT_MASK);
+}
+void guest_applet_wait(void) {
+    if (dm_teardown_is_parking()) { dm_teardown_check_current_thread(); return; }
+    unsigned mask = atomic_load_explicit(&dm_host_work, memory_order_relaxed) ? GFZ_APPLET : GFZ_PARK_MASK;
+    if (!(atomic_load_explicit(&g_gfz_wait, memory_order_relaxed) & mask)) return;
+    dm_thread_native_wait(1);
+    guest_wait_for(mask);
+    dm_thread_native_wait(0);
 }
 void guest_clock_freeze_for(int reason, int on) {
     pthread_mutex_lock(&g_gfz_mu);
     if (on) g_gfz_reasons |= 1u << reason; else g_gfz_reasons &= ~(1u << reason);
     guest_clock_freeze_apply(g_gfz_reasons != 0);
-    atomic_store(&g_gfz_bg, (g_gfz_reasons & 2u) != 0);
-    if (!(g_gfz_reasons & 2u)) pthread_cond_broadcast(&g_gfz_cv);   // after the clock is running again: a released read sees it continue
+    unsigned wait = g_gfz_reasons & GFZ_WAIT_MASK;
+    unsigned old = atomic_exchange(&g_gfz_wait, wait);
+    if (old & ~wait) pthread_cond_broadcast(&g_gfz_cv);   // applet waiters can also resume when another clock freeze still holds
+    pthread_mutex_unlock(&g_gfz_mu);
+}
+void dm_guest_clock_wake_teardown(void) {
+    pthread_mutex_lock(&g_gfz_mu);
+    g_gfz_reasons = 0;
+    guest_clock_freeze_apply(0);
+    atomic_store(&g_gfz_wait, 0);
+    pthread_cond_broadcast(&g_gfz_cv);
     pthread_mutex_unlock(&g_gfz_mu);
 }
 void guest_clock_freeze(int on) { guest_clock_freeze_for(0, on); }
@@ -123,12 +179,13 @@ HLE_FORCE("_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", "csrng serv
 // The profile's game_env (KEY=VALUE, separated by spaces; DM_GAME_ENV overrides it, also from Documents/env.txt) answers getenv for those names; any other name goes to the SDK's own getenv
 static const char **g_env_kv;   // "KEY=VALUE" strings, NULL-terminated
 static void game_env_init(void) {
-    const char *e = getenv("DM_GAME_ENV"); if (!e) e = DM_GAME_ENV;
+    const char *e = getenv("DM_GAME_ENV"); if (!e) e = dm_profile()->genv;
     int n = 0; for (const char *p = e; *p; p++) n += *p == '=';
     if (!(g_env_kv = calloc((size_t)n + 1, sizeof *g_env_kv))) die("game_env allocation failed");
     char *s = strdup(e); int k = 0;
     for (char *t = strtok(s, " "); t && k < n; t = strtok(NULL, " ")) if (strchr(t, '=')) g_env_kv[k++] = t;
     if (k) LOG("game environment (%s): %s", getenv("DM_GAME_ENV") ? "DM_GAME_ENV" : "game profile game_env", e);
+    else free(s);   // no accepted entry points into the copy
 }
 static const char *const *game_env(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, game_env_init); return g_env_kv; }
 HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's own getenv (an empty environ on Horizon) the rest", char *, g_getenv, const char *name) {
@@ -150,96 +207,23 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
 static void *(*g_sa_alloc)(void *, size_t), *(*g_sa_alloc_al)(void *, size_t, size_t);
 static int g_sa_big_align;
 static pthread_once_t g_sa_once = PTHREAD_ONCE_INIT;
+__attribute__((weak)) int dm_sdk_modules(module_t **out, int max) {   // strong definition in loader.c, standalone tests linking hle_os.c without loader.c scan g_mod
+    int n = 0;
+    for (int i = 0; i < g_nmod && n < max; i++)
+        if (!strcmp(g_mod[i].name, "sdk")) out[n++] = &g_mod[i];
+    return n;
+}
 static void sa_init(void) {
-    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) ms = &g_mod[i];
-    g_sa_alloc = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator8AllocateEm") : NULL;
-    g_sa_alloc_al = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator8AllocateEmm") : NULL;
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);   // sdk, else the subsdk module that defines it
+    for (int i = 0; i < nms && !(g_sa_alloc && g_sa_alloc_al); i++) {
+        if (!g_sa_alloc) g_sa_alloc = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEm");
+        if (!g_sa_alloc_al) g_sa_alloc_al = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEmm");
+    }
     if (!g_sa_alloc || !g_sa_alloc_al) die("StandardAllocator::Allocate not found in the SDK");
-    g_sa_big_align = DM_GAME_ALLOC_BIG_ALIGN;
+    g_sa_big_align = dm_profile()->alloc_big_align;
     if (g_sa_big_align) LOG("StandardAllocator::Allocate: allocations ≥ 64 KB are 64 KB aligned (game profile alloc_big_align: memory pool storage, see hle_os.c)");
 }
 HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed straight to the SDK; with the profile's alloc_big_align (13 Sentinels, Unicorn Overlord) allocations ≥ 64 KB are 64 KB aligned (memory pool start)", void *, h_mem_SAAllocate, void *self, size_t size) {
     pthread_once(&g_sa_once, sa_init);
     return g_sa_big_align && size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
-}
-
-// Address regions the game's modules take (nn::os::AllocateAddressRegion / FreeAddressRegion, Unity 6's own memory): passed straight to the SDK and counted. A refused region is
-// invisible to the host otherwise (the SDK's VammManager places regions in the alias region itself, and only the pages mapped into them reach MapPhysicalMemory): Graveyard Keeper 2's
-// Unity allocator got no region about 24 minutes into play, returned null to the Boehm GC's memalign, and the GC aborted (main+0x6cd910) with nothing in the log naming the cause.
-// One line per 256 MB crossed by the bytes reserved or by the highest region end, one red line per refusal (the first 8)
-static Result (*g_ar_alloc)(uint64_t *, size_t), (*g_ar_free)(uint64_t);
-static pthread_once_t g_ar_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t a, n; } *g_ar; static int g_nar, g_car; static uint64_t g_ar_bytes, g_ar_top;
-static void ar_init(void) {
-    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) ms = &g_mod[i];
-    g_ar_alloc = ms ? module_sym(ms, "_ZN2nn2os21AllocateAddressRegionEPmm") : NULL;
-    g_ar_free = ms ? module_sym(ms, "_ZN2nn2os17FreeAddressRegionEm") : NULL;
-    if (!g_ar_alloc || !g_ar_free) die("nn::os::AllocateAddressRegion / FreeAddressRegion not found in the SDK");
-}
-void svc_alias_range(uint8_t **base, size_t *size, uint64_t *mapped);   // hle_svc.c
-static void ar_log(const char *what, size_t size, Result r) {   // caller holds g_ar_mu
-    uint8_t *al; size_t ac; uint64_t mapped; svc_alias_range(&al, &ac, &mapped);
-    LOG("%s[mem] %s +%#zx%s: %d address regions live, %.2f GB reserved, region ends up to +%.2f GB of the alias region (%.2f GB), %.2f GB mapped", r ? "[RED] " : "", what, size,
-        r ? " refused" : "", g_nar, g_ar_bytes / 1073741824.0, g_ar_top / 1073741824.0, ac / 1073741824.0, mapped / 1073741824.0);
-    if (r) LOG("[RED] [mem] AllocateAddressRegion result %#x (0x1803: no free range that large left in the alias region)", r);
-}
-HLE_FORCE("_ZN2nn2os21AllocateAddressRegionEPmm", "passed straight to the SDK; the regions are counted, and a refusal is logged", Result, h_os_AllocAR, uint64_t *out, size_t size) {
-    pthread_once(&g_ar_once, ar_init);
-    Result r = g_ar_alloc(out, size);
-    pthread_mutex_lock(&g_ar_mu);
-    if (r) { static int nred; if (nred++ < 8) ar_log("AllocateAddressRegion", size, r); }
-    else {
-        if (g_nar == g_car) { int c = g_car ? g_car * 2 : 256; void *nw = realloc(g_ar, (size_t)c * sizeof *g_ar); if (nw) { g_ar = nw; g_car = c; } }
-        if (g_nar < g_car) { g_ar[g_nar].a = *out; g_ar[g_nar].n = size; g_nar++; g_ar_bytes += size; }
-        uint8_t *al; size_t ac; uint64_t mapped; svc_alias_range(&al, &ac, &mapped);
-        uint64_t t0 = g_ar_top, end = *out + size - (uint64_t)(uintptr_t)al;
-        if (end > g_ar_top && end <= ac) g_ar_top = end;
-        if ((g_ar_bytes - size) >> 28 != g_ar_bytes >> 28 || t0 >> 28 != g_ar_top >> 28) ar_log("AllocateAddressRegion", size, 0);
-    }
-    pthread_mutex_unlock(&g_ar_mu);
-    return r;
-}
-// StandardAllocator over more address space than the alias region holds: with virtual address memory a game may initialize its allocator over what the Switch's 64 GB alias region
-// allows (Pokémon Legends: Arceus 1.1.1: Initialize(nullptr, 32 GB) from nninitStartup, main+0x2779d8c; the SDK's AllocateAddressRegion refused it and nninitStartup reached Break at
-// sdk+0x39fb54). With a null address and a size that does not fit, the size becomes what the alias region has room for: less the regions made so far, the SDK's 62 MB node area (the
-// node-area cut, sdk_patches.py) and 256 MB for the regions made after it, in 32 MB steps (upstream's host rule, "StandardAllocators over 12 to 62 GB of address space"). The SDK lays out
-// the region and its CentralHeap from that size, and the pool, not the region, bounds what the heap maps. A request that fits is passed as it is
-static void (*g_sa_init)(void *, void *, size_t), (*g_sa_init_b)(void *, void *, size_t, bool);
-static pthread_once_t g_sa_init_once = PTHREAD_ONCE_INIT;
-static void sa_init_find(void) {
-    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) ms = &g_mod[i];
-    g_sa_init = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator10InitializeEPvm") : NULL;
-    g_sa_init_b = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator10InitializeEPvmb") : NULL;
-}
-static size_t sa_cap(void *addr, size_t size) {
-    if (addr) return size;
-    uint8_t *al; size_t ac; uint64_t mapped; svc_alias_range(&al, &ac, &mapped);
-    pthread_mutex_lock(&g_ar_mu); uint64_t used = g_ar_bytes; pthread_mutex_unlock(&g_ar_mu);
-    uint64_t keep = used + 0x3e00000 + 0x10000000, room = ac > keep ? (ac - keep) & ~(uint64_t)0x1ffffff : 0;
-    if (size <= room || !room) return size;
-    LOG("[mem] StandardAllocator::Initialize(nullptr, %.2f GB): %.2f GB of address space, what the alias region (%.2f GB) has room for", size / 1073741824.0, room / 1073741824.0, ac / 1073741824.0);
-    return (size_t)room;
-}
-HLE_FORCE("_ZN2nn3mem17StandardAllocator10InitializeEPvm", "passed to the SDK; with virtual address memory, a size the alias region has no room for is lowered to the room there is", void, h_mem_SAInit, void *self, void *addr, size_t size) {
-    pthread_once(&g_sa_init_once, sa_init_find);
-    if (!g_sa_init) die("StandardAllocator::Initialize(void *, size_t) not found in the SDK");
-    g_sa_init(self, addr, sa_cap(addr, size));
-}
-HLE_FORCE("_ZN2nn3mem17StandardAllocator10InitializeEPvmb", "passed to the SDK; with virtual address memory, a size the alias region has no room for is lowered to the room there is", void, h_mem_SAInitB, void *self, void *addr, size_t size, bool cache) {
-    pthread_once(&g_sa_init_once, sa_init_find);
-    if (!g_sa_init_b) die("StandardAllocator::Initialize(void *, size_t, bool) not found in the SDK");
-    g_sa_init_b(self, addr, sa_cap(addr, size), cache);
-}
-HLE_FORCE("_ZN2nn2os17FreeAddressRegionEm", "passed straight to the SDK; the regions are counted", Result, h_os_FreeAR, uint64_t addr) {
-    pthread_once(&g_ar_once, ar_init);
-    Result r = g_ar_free(addr);
-    pthread_mutex_lock(&g_ar_mu);
-    for (int i = 0; i < g_nar; i++) if (g_ar[i].a == addr) {
-        uint64_t b0 = g_ar_bytes, n = g_ar[i].n; g_ar_bytes -= n; g_ar[i] = g_ar[--g_nar];
-        if (b0 >> 28 != g_ar_bytes >> 28) ar_log("FreeAddressRegion", (size_t)n, 0);
-        break;
-    }
-    pthread_mutex_unlock(&g_ar_mu);
-    return r;
 }

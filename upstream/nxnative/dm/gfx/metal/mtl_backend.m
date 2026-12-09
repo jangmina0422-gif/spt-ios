@@ -7,7 +7,9 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "mtl_backend.h"
 
 // ---- Internal objects (held in ObjC classes, ARC manages Metal object lifetimes; exposed as opaque C pointers) ----
@@ -49,6 +51,14 @@ mtlb_ctx *mtlb_init(void) {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { err("MTLCreateSystemDefaultDevice", nil); return NULL; }
         if (!dev.hasUnifiedMemory) { err("unified-memory device check (needed for Shared render targets)", nil); return NULL; }
+#if TARGET_OS_OSX
+        if (@available(macOS 13.3, *)) {
+            if ([dev respondsToSelector:@selector(setShouldMaximizeConcurrentCompilation:)]) {
+                const char *mc = getenv("DM_MTL_MAX_CONCURRENT_COMPILE");
+                dev.shouldMaximizeConcurrentCompilation = (!mc || !*mc || atoi(mc) != 0);
+            }
+        }
+#endif
         MTLBCtx *c = [MTLBCtx new];
         c.dev = dev;
         c.queue = [dev newCommandQueue];

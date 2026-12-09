@@ -6,7 +6,7 @@ typedef struct { float amplitude_low, frequency_low, amplitude_high, frequency_h
 typedef struct { int player, motor; dm_vibration value; } dm_vibration_update;
 typedef struct { int player; uint64_t epoch; dm_vibration motor[2]; } dm_haptic_state;
 typedef struct { float intensity, sharpness; } dm_haptic_level;
-enum { DM_HAPTICS_INACTIVE = 1, DM_HAPTICS_INTERRUPTED = 2 };
+enum { DM_HAPTICS_INACTIVE = 1, DM_HAPTICS_INTERRUPTED = 2, DM_HAPTICS_UNFOCUSED = 4 };
 
 // The sink copies/enqueues each snapshot in order; called under the state lock, it must not reenter.
 // No hardware calls on the sending thread. A changed epoch invalidates all older queued snapshots.
@@ -15,6 +15,8 @@ void dm_haptics_route(int player, int available);   // clears old state even whe
 void dm_haptics_clear(int player);                 // engine reset: needs a fresh game signal
 uint64_t dm_haptics_epoch(int player);
 uint32_t dm_haptics_available(void);
+int dm_haptics_enabled(void);   // an output sink is installed and rumble is on (whether or not a controller has connected yet)
+void dm_haptics_set_enabled(int on);   // rumble on or off while the game runs
 void dm_haptics_suspend(unsigned reason, int suspended);
 void dm_haptics_send(const dm_vibration_update *updates, int count);   // one atomic batch
 dm_vibration dm_haptics_actual(int player, int motor);

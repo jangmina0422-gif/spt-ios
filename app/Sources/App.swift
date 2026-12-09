@@ -26,6 +26,8 @@ final class Model: ObservableObject {
     @Published var games: [URL] = []
     @Published var ipas: [URL] = []
     @Published var keysOK = false
+    @Published var keysFile: URL?          // 找到的密钥文件（不一定叫 prod.keys）
+    @Published var keysNote = ""           // 没找到时，文件夹里有什么（帮助排查）
     @Published var free = ""
     @Published var running = false
     @Published var stage = ""
@@ -119,8 +121,28 @@ final class Model: ObservableObject {
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         ipas = (all + games.flatMap { list($0) }).filter { $0.pathExtension.lowercased() == "ipa" }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        keysOK = fm.fileExists(atPath: docs.appendingPathComponent("prod.keys").path)
+        findKeys(all)
         free = freeSpace().map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? ""
+    }
+
+    // 密钥：最上层的 prod.keys；没有就认名字里带 .keys 的文件（例如「23.0.0 prod.keys」「prod.keys.txt」「PROD.KEYS」），再找游戏文件夹里
+    func findKeys(_ top: [URL]) {
+        func isKeys(_ u: URL) -> Bool {
+            let n = u.lastPathComponent.lowercased()
+            return !isDir(u) && (n.hasSuffix(".keys") || n.hasSuffix(".keys.txt") || n == "prod.keys") && !n.contains("title")
+        }
+        func rank(_ u: URL) -> Int { let n = u.lastPathComponent.lowercased(); return n == "prod.keys" ? 0 : n.contains("prod") ? 1 : 2 }
+        var found = top.filter(isKeys).sorted { rank($0) < rank($1) }.first
+        if found == nil { found = games.flatMap { list($0) }.filter(isKeys).sorted { rank($0) < rank($1) }.first }
+        // iCloud 里还没下载的文件是 .xxx.icloud 占位
+        let cloud = top.first { $0.lastPathComponent.lowercased().contains("keys") && $0.pathExtension == "icloud" }
+        keysFile = found; keysOK = found != nil
+        if found != nil { keysNote = "" }
+        else if cloud != nil { keysNote = "密钥还在 iCloud 里没下载到手机：在“文件”App 里点一下它，等下载完再回来" }
+        else {
+            let names = top.map(\.lastPathComponent).filter { $0 != "使用说明.txt" && !games.map(\.lastPathComponent).contains($0) }
+            keysNote = names.isEmpty ? "文件夹里没有其他文件" : "文件夹里有：" + names.prefix(8).joined(separator: "、")
+        }
     }
 
     func freeSpace() -> Int64? { try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage }
@@ -172,7 +194,7 @@ final class Model: ObservableObject {
         let rf = support.appendingPathComponent("result.json")
         try? fm.removeItem(at: rf)
         let job: [String: Any] = ["bundle": Bundle.main.bundlePath, "rt": support.appendingPathComponent("rt").path, "nsp_dir": game.path,
-                                  "keys": docs.appendingPathComponent("prod.keys").path, "out": out.path, "lang": lang, "log": log.path, "args": args,
+                                  "keys": (keysFile ?? docs.appendingPathComponent("prod.keys")).path, "out": out.path, "lang": lang, "log": log.path, "args": args,
                                   "lang_fallback": langFallback, "result": rf.path]
         let jf = support.appendingPathComponent("job.json")
         guard let data = try? JSONSerialization.data(withJSONObject: job), (try? data.write(to: jf)) != nil else { result = "无法写入任务文件"; return }
@@ -310,6 +332,7 @@ let gameLanguages = [("zh-Hans", "简体中文"), ("zh-Hant", "繁體中文"), (
 
 struct ContentView: View {
     @EnvironmentObject var m: Model
+    @Environment(\.scenePhase) private var phase
     @State private var confirmClean = false
     @State private var picked: URL?
 
@@ -317,8 +340,9 @@ struct ContentView: View {
         NavigationStack {
             List {
                 Section {
-                    Label(m.keysOK ? "已找到 prod.keys" : "缺少 prod.keys：点下面的按钮打开本 App 的文件夹，放进去",
+                    Label(m.keysOK ? "已找到密钥：\(m.keysFile?.lastPathComponent ?? "")" : "缺少 prod.keys：点下面的按钮打开本 App 的文件夹，放在最上层（和“使用说明.txt”同一层），回来下拉刷新",
                           systemImage: m.keysOK ? "checkmark.circle" : "exclamationmark.triangle").foregroundStyle(m.keysOK ? Color.primary : Color.red)
+                    if !m.keysOK && !m.keysNote.isEmpty { Text(m.keysNote).font(.caption).foregroundStyle(.secondary) }
                     Button { m.openInFiles() } label: { Label("打开本 App 的文件夹", systemImage: "folder") }
                     if m.games.isEmpty { Text("还没有游戏。把 NSP 放进本 App 的文件夹（每个游戏一个文件夹，更新和 DLC 放在一起），再下拉刷新。").font(.footnote) }
                     ForEach(m.games, id: \.self) { g in
@@ -367,6 +391,7 @@ struct ContentView: View {
             }
         }
         .onAppear { m.scan() }
+        .onChange(of: phase) { _, p in if p == .active && !m.running { m.scan() } }   // 从“文件”App 放好文件回来，自动刷新
         .sheet(item: $picked) { g in StartView(game: g).environmentObject(m) }
         .sheet(item: $m.shareIPA) { u in ShareSheet(items: [u]) }
     }

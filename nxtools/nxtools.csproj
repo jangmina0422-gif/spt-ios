@@ -15,7 +15,7 @@
     <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj" />
     <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Common/Ryujinx.Common.csproj" />
   </ItemGroup>
-  <!-- nx_extract --source-sha：和引擎的 nx_extract.csproj 一样嵌入它自己的 Program.cs + csproj（引擎原文件，不是 src/ 里改过 Main 的那份），脚本 nx_extract_source_sha 用同样两份文件比对 -->
+  <!-- nx_extract 的 source-sha 参数：和引擎的 nx_extract.csproj 一样嵌入它自己的 Program.cs + csproj（引擎原文件，不是 src/ 里改过 Main 的那份），脚本 nx_extract_source_sha 用同样两份文件比对 -->
   <ItemGroup>
     <EmbeddedResource Include="$(MSBuildThisFileDirectory)../upstream/nxnative/dm/tools/nx_extract/Program.cs" LogicalName="src0" />
     <EmbeddedResource Include="$(MSBuildThisFileDirectory)../upstream/nxnative/dm/tools/nx_extract/nx_extract.csproj" LogicalName="src1" />

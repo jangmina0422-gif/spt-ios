@@ -136,16 +136,17 @@ def patch_tbd(t):
         return t.replace('arm64e.x1-ios', 'arm64-ios') if 'arm64e.x1-ios' in t else t.replace('arm64e-ios', 'arm64-ios')
     return re.sub(r',\s*arm64e\.x1-ios|arm64e\.x1-ios\s*,\s*', '', t)
 ntbd = 0
-for root, dirs, files in os.walk(SDK):
+for root, dirs, files in os.walk(SDK, followlinks=True):   # 有的框架目录是符号链接；文件按字节读写（latin-1 不改任何字节）
     for f in files:
         if f.endswith('.tbd'):
             src = os.path.join(root, f); dst = os.path.join(TBD, os.path.relpath(src, SDK))
             try:
-                with open(src, encoding='utf-8') as h: t = h.read()
-            except (OSError, UnicodeDecodeError): continue
+                with open(src, 'rb') as h: t = h.read().decode('latin-1')
+            except OSError as e: print('读不了', src, e); continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, 'w', encoding='utf-8') as h: h.write(patch_tbd(t))
+            with open(dst, 'wb') as h: h.write(patch_tbd(t).encode('latin-1'))
             ntbd += 1
+print('WebKit:', sorted(os.listdir(os.path.join(SDK, 'System/Library/Frameworks/WebKit.framework'))), os.path.isfile(os.path.join(TBD, 'System/Library/Frameworks/WebKit.framework/WebKit.tbd')))
 for f in ('SDKSettings.json', 'SDKSettings.plist'): shutil.copy2(os.path.join(SDK, f), os.path.join(TBD, f))
 print(f'.tbd 改写成 arm64：{ntbd} 个')
 point(TBD)

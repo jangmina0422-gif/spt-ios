@@ -11,8 +11,9 @@ RT = None
 REPO = None
 
 
-def setup(rt, dylibs=None):
-    """dylibs: {'nx_extract': fn, 'dmsh_xlate': fn, 'spirv-cross': fn}, each fn(argc, argv, out_fd, err_fd) (ctypes); without one, NXIOS_EXEC_<TOOL> names an executable"""
+def setup(rt, dylibs=None, kit=None, nxcc=None):
+    """dylibs: {'nx_extract': fn, 'dmsh_xlate': fn, 'spirv-cross': fn}, each fn(argc, argv, out_fd, err_fd) (ctypes); without one, NXIOS_EXEC_<TOOL> names an executable.
+    kit: the host kit folder (default rt/hostkit); nxcc: the path of nxcc.dylib (the compiler the host is built with on the device)"""
     global RT, REPO
     RT = Path(rt); REPO = RT / 's2' / 'nxnative'
     proc.install(bin_dir=str(RT / 'bin'))
@@ -24,6 +25,10 @@ def setup(rt, dylibs=None):
         if fn: tools.configure(name, 'dylib', fn, serial=name == 'nx_extract')
         elif exe: tools.configure(name, 'exec', exe)
     from . import pack; proc.tool('bash')(pack.bash)
+    pack.KIT = str(kit or RT / 'hostkit')
+    if nxcc:
+        from .cc import Nxcc
+        pack.NXCC = Nxcc(str(nxcc))
     proc.placeholders()
     # the chain's tool fingerprints read the translator's files (dmsh_chain.py tools_now): placeholders where the Mac build keeps them
     xlate.parent.mkdir(parents=True, exist_ok=True)

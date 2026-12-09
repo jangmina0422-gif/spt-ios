@@ -340,9 +340,11 @@ struct ContentView: View {
         NavigationStack {
             List {
                 Section {
-                    Label(m.keysOK ? "已找到密钥：\(m.keysFile?.lastPathComponent ?? "")" : "缺少 prod.keys：点下面的按钮打开本 App 的文件夹，放在最上层（和“使用说明.txt”同一层），回来下拉刷新",
-                          systemImage: m.keysOK ? "checkmark.circle" : "exclamationmark.triangle").foregroundStyle(m.keysOK ? Color.primary : Color.red)
-                    if !m.keysOK && !m.keysNote.isEmpty { Text(m.keysNote).font(.caption).foregroundStyle(.secondary) }
+                    if !m.keysOK {
+                        Label("缺少 prod.keys：点下面的按钮打开本 App 的文件夹，放在最上层（和“使用说明.txt”同一层）",
+                              systemImage: "exclamationmark.triangle").foregroundStyle(Color.red)
+                        if !m.keysNote.isEmpty { Text(m.keysNote).font(.caption).foregroundStyle(.secondary) }
+                    }
                     Button { m.openInFiles() } label: { Label("打开本 App 的文件夹", systemImage: "folder") }
                     if m.games.isEmpty { Text("还没有游戏。把 NSP 放进本 App 的文件夹（每个游戏一个文件夹，更新和 DLC 放在一起），再下拉刷新。").font(.footnote) }
                     ForEach(m.games, id: \.self) { g in
@@ -352,7 +354,7 @@ struct ContentView: View {
                             .swipeActions { Button("选项") { picked = g }.tint(.blue) }
                     }
                 } header: { Text("游戏") } footer: {
-                    if !m.free.isEmpty { Text("剩余空间：\(m.free)（一个游戏大约要 NSP 大小的 3 倍）") }
+                    if let f = m.freeSpace(), f < 20 << 30 { Text("剩余空间只有 \(m.free)，一个游戏大约要 NSP 大小的 3 倍").foregroundStyle(.red) }
                 }
                 Section {
                     NavigationLink { SettingsView().environmentObject(m) } label: {
@@ -362,7 +364,7 @@ struct ContentView: View {
                             Text(m.ipaDirect ? "直接进游戏" : "先进启动器").font(.footnote).foregroundStyle(.secondary)
                         }
                     }
-                } footer: { Text("iOS · IPA 和 通用与步骤，选项同电脑端，会记住。") }
+                }
                 if m.running || !m.lines.isEmpty || !m.result.isEmpty {
                     Section("进度") {
                         if m.running { HStack { ProgressView(); Text(m.stage).bold() } } else if !m.result.isEmpty { Text(m.result).bold() }
@@ -373,13 +375,12 @@ struct ContentView: View {
                         }
                     }
                 }
-                Section("做好的 IPA（分享给签名工具安装）") {
-                    if m.ipas.isEmpty { Text("还没有").font(.footnote) }
+                if !m.ipas.isEmpty { Section("做好的 IPA（分享给签名工具安装）") {
                     ForEach(m.ipas, id: \.self) { u in
                         ShareLink(item: u) { Label(u.lastPathComponent, systemImage: "square.and.arrow.up") }
                             .swipeActions { Button("删除", role: .destructive) { try? FileManager.default.removeItem(at: u); m.scan() } }
                     }
-                }
+                } }
                 Section {
                     Button("删除工作文件（解包和中间产物）", role: .destructive) { confirmClean = true }.disabled(m.running)
                 }

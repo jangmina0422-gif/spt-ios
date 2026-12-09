@@ -17,5 +17,8 @@ for p in PARTS:
         shutil.copytree(s, d, ignore=lambda dirpath, names: [x for x in names if x.endswith(SKIP) or '.orig' in x or x in ('gen', 'tests')])
     else:
         os.makedirs(os.path.dirname(d), exist_ok=True); shutil.copy2(s, d)
+import glob
+for s in glob.glob(os.path.join(SRC, 'dm', 'gfx', '*.[ch]')):   # the graphics root's own sources (hle_vi.c ...: the Makefile's ../gfx/*.c)
+    shutil.copy2(s, os.path.join(DST, 'dm', 'gfx', os.path.basename(s)))
 for r, ds, fs in os.walk(DST): n += len(fs)
 print(f'{n} files → {DST}')

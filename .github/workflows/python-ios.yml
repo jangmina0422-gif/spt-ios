@@ -1,0 +1,75 @@
+# iPhone 版 Python 3.14.11：全部从官方源码编（python.org 的 CPython、meta/zstd、libffi/libffi、PyPI 的扩展源码包），不用第三方预编译包。
+# 产物 python-ios：Python.framework + 标准库 + site-packages（pycryptodome、lz4、capstone）
+name: python-ios
+on: workflow_dispatch
+env:
+  PY_VER: 3.14.11
+  PY_SHA256: 700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335
+  ZSTD_VER: 1.6.0
+  ZSTD_SHA256: 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+  FFI_VER: 3.8.3
+  FFI_SHA256: ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
+  MINOS: '15.0'
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.14' }
+      - name: 下载源码（全部校验 SHA-256）
+        run: |
+          mkdir -p dl && cd dl
+          get() { curl -sSL -o "$1" "$2"; echo "$3  $1" | shasum -a 256 -c; }
+          get python.tar.xz https://www.python.org/ftp/python/$PY_VER/Python-$PY_VER.tar.xz $PY_SHA256
+          get zstd.tar.gz https://github.com/meta/zstd/releases/download/v$ZSTD_VER/zstd-$ZSTD_VER.tar.gz $ZSTD_SHA256
+          get ffi.tar.gz https://github.com/libffi/libffi/releases/download/v$FFI_VER/libffi-$FFI_VER.tar.gz $FFI_SHA256
+          get lz4.tar.gz https://files.pythonhosted.org/packages/source/l/lz4/lz4-4.4.5.tar.gz 5f0b9e53c1e82e88c10d7c180069363980136b9d7a8306c4dca4f760d60c39f0
+          get capstone.tar.gz https://files.pythonhosted.org/packages/source/c/capstone/capstone-5.0.9.tar.gz 0429af292ddc604d3c9344696807e281d5e728db029f00e6a4ea9e3bff1aac9e
+          get crypto.tar.gz https://files.pythonhosted.org/packages/source/p/pycryptodome/pycryptodome-4.7.0.tar.gz 64bca4827d2cd3aa068645da98195797283b0ff5a1a4171576539bb537ccda55
+          for f in *.tar.*; do tar -xf $f; done; ls
+      - name: zstd 和 libffi（iPhone 静态库）
+        run: |
+          DEPS=$PWD/deps; mkdir -p $DEPS
+          export CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=$MINOS"
+          make -C dl/zstd-$ZSTD_VER/lib -j5 libzstd.a CC="$CC" > /dev/null
+          mkdir -p $DEPS/lib $DEPS/include && cp dl/zstd-$ZSTD_VER/lib/libzstd.a $DEPS/lib/ && cp dl/zstd-$ZSTD_VER/lib/{zstd.h,zstd_errors.h,zdict.h} $DEPS/include/
+          cd dl/libffi-$FFI_VER
+          ./configure --host=aarch64-apple-ios --prefix=$DEPS --disable-shared --enable-static --disable-docs --disable-multi-os-directory CC="$CC" > /dev/null
+          make -j5 install > /dev/null
+          ls $DEPS/lib $DEPS/include
+      - name: iPhone 版 CPython
+        run: |
+          DEPS=$PWD/deps; PFX=$PWD/py-ios; BUILDPY=$(which python3.14); python3.14 --version
+          cd dl/Python-$PY_VER
+          export PATH="$PWD/Apple/iOS/Resources/bin:$PATH"
+          ./configure --host=arm64-apple-ios --build=arm64-apple-darwin --with-build-python=$BUILDPY --enable-framework=$PFX \
+            LIBZSTD_CFLAGS="-I$DEPS/include" LIBZSTD_LIBS="-L$DEPS/lib -lzstd" LIBFFI_CFLAGS="-I$DEPS/include" LIBFFI_LIBS="-L$DEPS/lib -lffi" \
+            > ../../py-config.log 2>&1 || { tail -40 ../../py-config.log; exit 1; }
+          make -j5 > ../../py-build.log 2>&1 || { grep -B3 -A10 -E "error:|Error " ../../py-build.log | head -60; exit 1; }
+          make install > ../../py-install.log 2>&1 || { tail -30 ../../py-install.log; exit 1; }
+          grep -A30 "following modules" ../../py-build.log | head -30 || true
+          cd $PFX; find . -maxdepth 3 | head -30; du -sh .
+      - name: 扩展模块（pycryptodome、lz4、capstone）
+        run: |
+          PFX=$PWD/py-ios
+          FW=$(dirname $(find $PFX -name Python.framework -maxdepth 3 | head -1)); echo "framework: $FW"
+          INC=$(find $PFX -name Python.h -path "*python3.14*" | head -1 | xargs dirname); echo "include: $INC"
+          SUF=$(ls $(find $PFX -type d -name lib-dynload | head -1) | grep -m1 -o '\.cpython-.*\.so$'); echo "suffix: $SUF"
+          SP=$PWD/site-packages; mkdir -p $SP
+          CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=$MINOS -I$INC"
+          LD="-F$FW -framework Python"
+          python3.14 pyios/cross_ext.py crypto dl/pycryptodome-4.7.0 $SP $SUF -- $CC -- $LD
+          python3.14 pyios/cross_ext.py lz4 dl/lz4-4.4.5 $SP $SUF -- $CC -- $LD
+          cmake -G Ninja -S dl/capstone-5.0.9/src -B cs -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=$MINOS \
+            -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON -DBUILD_SHARED_LIBS=ON -DCAPSTONE_BUILD_TESTS=OFF \
+            -DCAPSTONE_BUILD_CSTOOL=OFF -DCAPSTONE_BUILD_STATIC=OFF > /dev/null && ninja -C cs > /dev/null
+          cp -R dl/capstone-5.0.9/capstone $SP/ && rm -rf $SP/capstone/lib && mkdir -p $SP/capstone/lib && cp cs/libcapstone*.dylib $SP/capstone/lib/
+          find $SP -name "*.so" -o -name "*.dylib" | wc -l; file $SP/capstone/lib/*.dylib | head -3; du -sh $SP
+      - name: 打包
+        run: |
+          tar -czf python-ios.tar.gz py-ios site-packages
+          ls -la python-ios.tar.gz
+      - uses: actions/upload-artifact@v4
+        with: { name: python-ios, path: python-ios.tar.gz }

@@ -1,0 +1,31 @@
+# iPhone 宿主工具包：手机上按游戏编译、链接游戏宿主要用的东西（SDK 子集、预编好的与游戏无关部分、Swift 启动设置界面、libvpx），
+# 并用官方 LLVM 21.1.8（和手机上的 nxcc 同一版本）按手机上的同一套命令编一遍、链接一遍来核对。说明见 tools/hostkit.py。
+name: host-kit
+on: workflow_dispatch
+permissions:
+  contents: write
+env:
+  LLVM_VER: 21.1.8
+jobs:
+  kit:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 26
+        run: X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
+      - name: 官方 LLVM 21.1.8（macOS ARM64）
+        run: |
+          curl -sSL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VER/LLVM-$LLVM_VER-macOS-ARM64.tar.xz
+          shasum -a 256 llvm.tar.xz
+          mkdir llvm && tar -xf llvm.tar.xz -C llvm --strip-components 1 && rm llvm.tar.xz
+          llvm/bin/clang --version | head -1; ls llvm/bin | grep -E '^(ld64.lld|llvm-ar|llvm-objdump)$'
+      - name: 生成并核对宿主工具包
+        run: python3 tools/hostkit.py upstream/nxnative/dm "$PWD/kit" "$PWD/llvm"
+      - name: 上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf hostkit-ios.tar.gz kit; ls -la hostkit-ios.tar.gz
+          gh release create build-hostkit --prerelease --title "iPhone host kit" --notes "宿主工具包" || true
+          gh release upload build-hostkit hostkit-ios.tar.gz --clobber

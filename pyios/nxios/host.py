@@ -1,0 +1,75 @@
+# 在手机上编游戏宿主（替代 build_ipa.sh 里的 xcodegen + xcodebuild）。
+# 宿主工具包（云端 tools/hostkit.py 生成，和 dm 源码同一版本）里有：
+#   build.json   要按游戏编的源文件和参数（从 dm/host/Makefile 展开的编译命令得来）、链接参数、用到的 dm 文件的指纹
+#   sdk/         iPhone SDK 里实际用到的头文件和链接存根（.tbd）
+#   clang/       clang 自带头文件（-resource-dir）
+#   obj/         与游戏无关、已经编好的目标文件（含 Swift 写的启动设置界面 Launcher.o）
+#   lib/         libvpx.a、libclang_rt.ios.a
+# 编译和链接都通过调用方给的 cc(argv) / ld(argv) 执行：手机上是 nxcc.dylib，云端核对时是官方 LLVM 21 的 clang / ld64.lld。
+# 两边用的是这里生成的同一套命令行。
+import hashlib, json, os
+
+def load(kit):
+    with open(os.path.join(kit, 'build.json'), encoding='utf-8') as f: return json.load(f)
+
+def check_sources(kit, dm, b=None):   # 工具包里预编的部分和手机上的 dm 源码必须是同一版本：逐个核对用到的 dm 文件
+    b = b or load(kit); bad = []
+    for rel, sha in b['dm_files'].items():
+        p = os.path.join(dm, rel)
+        try:
+            with open(p, 'rb') as f: h = hashlib.sha256(f.read()).hexdigest()[:16]
+        except OSError: h = 'missing'
+        if h != sha: bad.append(f'{rel} ({h} / {sha})')
+    return bad
+
+def compile_args(kit, b, dm, gen, src, obj, sysroot=None, extra=()):
+    s = b['sources'].get(src, {})
+    a = ['clang', '-target', b['target'], '-isysroot', sysroot or os.path.join(kit, 'sdk'), '-resource-dir', os.path.join(kit, 'clang')]
+    a += b['cflags']
+    if src.endswith('.m'): a += b['objcflags']
+    for d in b['incs']: a.append('-I' + (gen if d == '$GEN' else os.path.join(dm, d)))
+    a += b['defs'] + s.get('flags', []) + list(extra)
+    return a + ['-c', os.path.join(dm, src), '-o', obj]
+
+def segprot(flags):   # gen_embed.py 打印的 -Wl,-segprot,__DMxW,rw,rw → ld64.lld 的参数
+    out = []
+    for f in flags.split():
+        p = f.split(',')
+        if p[0] == '-Wl' and len(p) == 5 and p[1] == '-segprot': out += ['-segprot', p[2], p[3], p[4]]
+        elif f: raise ValueError('gen_embed.py 打印了不认识的链接参数: ' + f)
+    return out
+
+def link_args(kit, b, objs, out, sysroot=None, extra=()):
+    sr = sysroot or os.path.join(kit, 'sdk')
+    a = ['ld64.lld', '-arch', 'arm64', '-platform_version', 'ios', b['min_os'], b['sdk_version'], '-syslibroot', sr, '-o', out]
+    a += list(objs) + [os.path.join(kit, o) for o in b['kit_objs']] + [os.path.join(kit, l) for l in b['libs']]
+    a += ['-L', sr + '/usr/lib/swift', '-rpath', '/usr/lib/swift', '-rpath', '@executable_path/Frameworks']
+    for f in b['frameworks']: a += ['-framework', f]
+    return a + b['ldlibs'] + list(extra)
+
+def build(kit, dm, gen, work, cc, ld, embed=None, embed_flags='', out=None, sysroot=None, log=print, progress=None):
+    """编出宿主可执行文件。gen = 放 game_profile.h 的目录；embed = gen_embed.py 生成的 .S（可选）。
+    cc / ld 收到完整 argv，返回 (退出码, 输出文字)。返回可执行文件路径；失败抛 RuntimeError。"""
+    b = load(kit)
+    bad = check_sources(kit, dm, b)
+    if bad: raise RuntimeError('宿主工具包和 dm 源码不是同一版本: ' + '; '.join(bad[:5]) + (f' 等 {len(bad)} 个' if len(bad) > 5 else ''))
+    od = os.path.join(work, 'obj'); os.makedirs(od, exist_ok=True)
+    objs, todo = [], [s for s in b['game']]
+    if embed: todo.append(None)
+    for i, src in enumerate(todo):
+        if src is None:   # 嵌入的游戏模块
+            o = os.path.join(od, 'embed.o')
+            a = ['clang', '-target', b['target'], '-isysroot', sysroot or os.path.join(kit, 'sdk'), '-resource-dir', os.path.join(kit, 'clang'), '-c', embed, '-o', o]
+            name = 'embed.S'
+        else:
+            o = os.path.join(od, src.replace('/', '__') + '.o'); a = compile_args(kit, b, dm, gen, src, o, sysroot); name = src
+        if progress: progress(i, len(todo), name)
+        rc, msg = cc(a)
+        if rc != 0: raise RuntimeError(f'编译 {name} 失败 ({rc}):\n{msg[-4000:]}')
+        objs.append(o)
+    out = out or os.path.join(work, 'DmIOS')
+    if progress: progress(len(todo), len(todo), '链接')
+    rc, msg = ld(link_args(kit, b, objs, out, sysroot, segprot(embed_flags)))
+    if rc != 0: raise RuntimeError(f'链接失败 ({rc}):\n{msg[-4000:]}')
+    if msg.strip(): log(msg.strip()[-2000:])
+    return out

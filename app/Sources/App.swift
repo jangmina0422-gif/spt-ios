@@ -537,7 +537,7 @@ struct SettingsView: View {
                 Picker("游戏语言", selection: $m.lang) { ForEach(gameLanguages, id: \.0) { Text("\($0.1)  (\($0.0))").tag($0.0) } }
                 Toggle("不支持时自动换繁体中文，再不行用默认", isOn: $m.langFallback)
                 Toggle("允许损坏文件（强行打包，可能闪退）", isOn: $m.allowDamaged)
-                Pending("打 A14 补丁（NX2Apple 引擎）", "需要 apply_a14.py")
+                HStack { Text("A14 补丁"); Spacer(); Text("已打进引擎 ✓").font(.footnote).foregroundStyle(.green) }
                 Toggle("单个游戏文件：新建文件夹并移进去", isOn: $m.makeFolder)
                 Toggle("放游戏图标（icon.jpg）", isOn: $m.copyIcon)
                 Toggle("文件夹改成游戏名", isOn: $m.renameFolder)

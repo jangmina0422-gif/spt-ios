@@ -281,6 +281,9 @@ static bool boot_switches(NSString *doc, NSString *res) {
         setenv("DM_ROMFS_OVERLAY", variantRom.fileSystemRepresentation, 1);
         fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n");
     }
+    // nx2apple-a14: DM_NVN_NOACCESS_FILL on unless an env file says otherwise (DM_NVN_NOACCESS_FILL=0 turns it off). 01007D60128A4000, 010041A00FB14000 and
+    // 01009B801E770000 draw their logos, title and button pictures from COMPRESSIBLE textures in CPU_NO_ACCESS pools; each app needed it in its own Documents/env.txt
+    if (!getenv("DM_NVN_NOACCESS_FILL")) { setenv("DM_NVN_NOACCESS_FILL", "1", 1); fprintf(stderr, "boot: env DM_NVN_NOACCESS_FILL=1 (apply_a14 default)\n"); }
     setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
     setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
     return true;
@@ -461,6 +464,9 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 @property (strong, nonatomic) UIWindow *window;
 @end
 @implementation SceneDelegate
+// iPadOS 27 asks the window scene's delegate for the orientations and no longer the app delegate (application:supportedInterfaceOrientationsForWindow:): without this an
+// iPad Air 4 on 27.2.1 kept the launcher and the game in landscape under Rotation auto although the Info.plist lists all four for the iPad. The same list as the app delegate's
+- (UIInterfaceOrientationMask)supportedInterfaceOrientationsForWindowScene:(UIWindowScene *)windowScene { (void)windowScene; return front_ios_app_orientations(); }
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)o {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = front_ios_root();

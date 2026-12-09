@@ -21,6 +21,11 @@ for p in PARTS:
     if os.path.isdir(s): shutil.copytree(s, d, ignore=ignore)
     else: os.makedirs(os.path.dirname(d), exist_ok=True); shutil.copy2(s, d)
 subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'local_patches.py'), DST], check=True)
+# The A14 patch (graphics fixes, iPad rotation, Chinese launcher), then drop its .bak copies.
+subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'apply_a14.py'), DST], check=True)
+for r, ds, fs in os.walk(DST):
+    for f in fs:
+        if f.endswith('.bak'): os.remove(os.path.join(r, f))
 n = size = 0; big = []
 for r, ds, fs in os.walk(DST):
     for f in fs:

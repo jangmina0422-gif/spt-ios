@@ -7315,7 +7315,11 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
     // COMPRESSIBLE is a memory-compression hint, not a data format. In a CPU_NO_ACCESS pool the game never writes the storage, so the memory may mean nothing to the CPU (Rhythm Heaven Groove's render
     // targets). In a pool the CPU writes the texels are plain: SD GUNDAM G GENERATION CROSS RAYS (SDK 9.4.1) sets it on every texture it creates in 0xa2 pools and writes ordinary texels into them,
     // and skipping the fill left all 74 of them with content 0, the screen black but for text
-    if (no_cpu && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;
+    // DM_NVN_NOACCESS_FILL=1 fills such a texture too when its storage holds data: 01007D60128A4000 reads its logo and title atlas (2048x1024 RGBA8, flags COMPRESSIBLE) from
+    // files into a CPU_NO_ACCESS | GPU_CACHED | COMPRESSIBLE pool (flags 0xa1), 7,560,258 of its 8,388,608 storage bytes non-zero at first use; left a GPU texture of zeros, its eight
+    // logo and title sprites drew nothing over the white background. Off by default, as a render target's storage there may hold compression tags (an all-zero storage is still not filled: mem_any below)
+    static int nac_fill = -1; if (nac_fill < 0) { const char *e = getenv("DM_NVN_NOACCESS_FILL"); nac_fill = e && atoi(e) != 0; if (nac_fill) MLOG("DM_NVN_NOACCESS_FILL=1: COMPRESSIBLE textures in CPU_NO_ACCESS pools are filled from their storage when it holds data"); }
+    if (no_cpu && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !nac_fill) return 0;
     static int flush_fill = -1; if (flush_fill < 0) { const char *e = getenv("DM_NVN_FLUSH_FILL"); flush_fill = !e || atoi(e) != 0; }
     if (!no_cpu && !uncached && (!flush_fill || !nvn_flushed(t->mem, t->L.size))) return 0;
     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return 0;   // the upload batch belongs to the submit thread

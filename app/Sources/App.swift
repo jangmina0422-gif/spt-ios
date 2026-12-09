@@ -3,6 +3,7 @@
 // 生成的 IPA 用“分享”交给自己的签名工具安装。转换要在前台进行（切到后台 iOS 会暂停它），期间屏幕保持常亮。
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 struct ConverterApp: App {
@@ -166,6 +167,42 @@ final class Model: ObservableObject {
         }
     }
 
+    // 不经过“文件”App 的文件夹，直接从任意位置导入（有的签名/安装方式下“文件”App 里看不到本 App 的文件夹）
+    @Published var importing = ""
+    enum ImportKind { case keys, nsps, folder }
+    func importFiles(_ urls: [URL], as kind: ImportKind) {
+        guard !urls.isEmpty, importing.isEmpty else { return }
+        importing = "正在导入…"
+        let docs = self.docs
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager()
+            var errs: [String] = []
+            func copy(_ src: URL, _ dst: URL) {
+                let ok = src.startAccessingSecurityScopedResource(); defer { if ok { src.stopAccessingSecurityScopedResource() } }
+                DispatchQueue.main.async { self.importing = "正在导入：\(src.lastPathComponent)（大文件需要一些时间）" }
+                do { if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }; try fm.copyItem(at: src, to: dst) }
+                catch { errs.append("\(src.lastPathComponent)：\(error.localizedDescription)") }
+            }
+            switch kind {
+            case .keys: copy(urls[0], docs.appendingPathComponent("prod.keys"))
+            case .folder: for u in urls { copy(u, docs.appendingPathComponent(u.lastPathComponent)) }
+            case .nsps:   // 一次选的 NSP（本体、更新、DLC）放进同一个游戏文件夹，以第一个文件命名
+                let dir = docs.appendingPathComponent(urls[0].deletingPathExtension().lastPathComponent)
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                for u in urls { copy(u, dir.appendingPathComponent(u.lastPathComponent)) }
+            }
+            DispatchQueue.main.async {
+                self.importing = ""
+                self.result = errs.isEmpty ? "导入完成" : "导入失败：" + errs.joined(separator: "；")
+                self.scan()
+            }
+        }
+    }
+
+    func openInFiles() {   // “文件”App 直接打开本 App 的文件夹
+        if let u = URL(string: "shareddocuments://" + docs.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!) { UIApplication.shared.open(u) }
+    }
+
     func cleanup() {   // 每个游戏文件夹里的 <title ID>_build 工作文件夹（解包和中间产物，几 GB）
         for g in games {
             for n in (try? fm.contentsOfDirectory(atPath: g.path)) ?? [] where n.hasSuffix("_build") || n.hasSuffix("-work") {
@@ -180,14 +217,22 @@ struct ContentView: View {
     @EnvironmentObject var m: Model
     @State private var confirmClean = false
     @State private var picked: URL?
+    @State private var importKind: Model.ImportKind = .nsps
+    @State private var showImporter = false
 
     var body: some View {
         NavigationStack {
             List {
                 Section("准备") {
-                    Label(m.keysOK ? "已找到 prod.keys" : "缺少 prod.keys：用“文件”App 放进本 App 的文件夹",
+                    Label(m.keysOK ? "已找到 prod.keys" : "缺少 prod.keys：点下面的“导入 prod.keys”",
                           systemImage: m.keysOK ? "checkmark.circle" : "exclamationmark.triangle").foregroundStyle(m.keysOK ? Color.primary : Color.red)
                     if !m.free.isEmpty { Text("可用空间：\(m.free)（一个游戏大约要 NSP 大小的 3 倍）").font(.footnote) }
+                    Button { importKind = .keys; showImporter = true } label: { Label("导入 prod.keys", systemImage: "key") }
+                    Button { importKind = .nsps; showImporter = true } label: { Label("导入一个游戏的 NSP（本体、更新、DLC 一起选）", systemImage: "square.and.arrow.down") }
+                    Button { importKind = .folder; showImporter = true } label: { Label("导入游戏文件夹", systemImage: "folder.badge.plus") }
+                    Button { m.openInFiles() } label: { Label("在“文件”App 中打开本 App 的文件夹", systemImage: "folder") }
+                    if !m.importing.isEmpty { HStack { ProgressView(); Text(m.importing).font(.footnote) } }
+                    Text("本 App 的文件夹：\(m.docs.path)").font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Section {
                     NavigationLink { SettingsView().environmentObject(m) } label: {
@@ -202,7 +247,7 @@ struct ContentView: View {
                     if m.games.isEmpty { Text("还没有游戏。把 NSP 放进本 App 的文件夹（每个游戏一个文件夹，更新和 DLC 放在一起），再下拉刷新。").font(.footnote) }
                     ForEach(m.games, id: \.self) { g in
                         Button { picked = g } label: { Label(g.lastPathComponent, systemImage: "gamecontroller") }
-                            .disabled(m.running || !m.keysOK)
+                            .disabled(m.running || !m.keysOK || !m.importing.isEmpty)
                     }
                 } header: { Text("游戏（点一下开始转换）") }
                 if m.running || !m.lines.isEmpty || !m.result.isEmpty {
@@ -234,6 +279,10 @@ struct ContentView: View {
         }
         .onAppear { m.scan() }
         .sheet(item: $picked) { g in StartView(game: g).environmentObject(m) }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: importKind == .folder ? [.folder] : [.item],
+                      allowsMultipleSelection: importKind != .keys) { r in
+            if case .success(let urls) = r { m.importFiles(urls, as: importKind) } else if case .failure(let e) = r { m.result = "无法打开：\(e.localizedDescription)" }
+        }
     }
 }
 

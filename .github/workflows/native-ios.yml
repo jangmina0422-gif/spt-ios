@@ -1,10 +1,17 @@
 # The iPhone converter's native parts, besides the compiler (llvm-ios.yml) and Python (python-ios.yml):
 #   nxtools.dylib   nx_extract + the shader translator (NativeAOT), entries *_main and *_run (output to given fds, several threads at once)
 #   nxspirv.dylib   spirv-cross's command line as nx_spirv_cross_run (official source, tag checked against its commit)
+#   kit             the iPhone host kit (tools/hostkit.py; also in host-kit.yml), here because this workflow gets an Xcode 27 runner
 #   host check      the game host (upstream/nxnative, NX2Apple's engine) built for the Mac with Xcode, and every iOS host source compiled for the iPhone (the engine's compile_check.py)
 # Outputs go to the private repository's release build-native (the Actions artifact storage is full)
 name: native-ios
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 只跑一项（nxtools / nxspirv / host-check / kit；空 = 全部）
+        required: false
+        default: ''
 permissions:
   contents: write
 env:
@@ -12,6 +19,7 @@ env:
   SPVC_COMMIT: f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7
 jobs:
   nxtools:
+    if: inputs.only == '' || inputs.only == 'nxtools'
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -40,6 +48,7 @@ jobs:
           gh release upload build-native nxtools-ios.zip --clobber
 
   nxspirv:
+    if: inputs.only == '' || inputs.only == 'nxspirv'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -78,6 +87,7 @@ jobs:
           gh release upload build-native nxspirv-ios.zip --clobber
 
   host-check:
+    if: inputs.only == '' || inputs.only == 'host-check'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
@@ -90,3 +100,34 @@ jobs:
           ls -la dmhost; grep -c warning ../../../../host.log || true
       - name: iPhone 目标编译全部宿主源码（引擎的 compile_check.py，含 mtl_srclib.m）
         run: set -o pipefail; GAME=0100346017304000 python3 upstream/nxnative/dm/ios/tools/compile_check.py 2>&1 | tail -60
+
+  kit:
+    if: inputs.only == '' || inputs.only == 'kit'
+    runs-on: xcode-27
+    env:
+      LLVM_VER: 21.1.8
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode（最新）
+        run: X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
+      - name: 官方 LLVM 21.1.8（macOS ARM64）
+        run: |
+          curl -sSL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VER/LLVM-$LLVM_VER-macOS-ARM64.tar.xz
+          shasum -a 256 llvm.tar.xz
+          mkdir llvm && tar -xf llvm.tar.xz -C llvm --strip-components 1 && rm llvm.tar.xz
+          llvm/bin/clang --version | head -1; ls llvm/bin | grep -E '^(ld64.lld|llvm-ar|llvm-objdump)$'
+      - name: 生成并核对宿主工具包
+        run: python3 tools/hostkit.py upstream/nxnative/dm "$PWD/kit" "$PWD/llvm"
+      - name: 共享字体替身（make_shared_fonts.py 要 fontTools 和 macOS 的 Arial Unicode，手机上都没有）
+        run: |
+          python3 -m venv fv && fv/bin/pip install -q fonttools
+          mkdir -p kit/font && fv/bin/python upstream/nxnative/dm/tools/make_shared_fonts.py kit/font
+          ls -la kit/font; du -sh kit/font
+      - name: 上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf hostkit-ios.tar.gz kit; ls -la hostkit-ios.tar.gz
+          gh release create build-hostkit --prerelease --title "iPhone host kit" --notes "宿主工具包" || true
+          gh release upload build-hostkit hostkit-ios.tar.gz --clobber

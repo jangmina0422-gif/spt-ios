@@ -1,0 +1,64 @@
+# iPhone 版编译器库 nxcc.dylib：LLVM 21.1.8 的 clang + lld（只要 AArch64 和 Mach-O）交叉编译成 iOS 静态库，再和 nxcc.cpp 合成一个动态库。
+# 第一次要很久：中间结果放在 ccache 里（失败也保存），重跑会快很多。
+name: llvm-ios
+on: workflow_dispatch
+env:
+  LLVM_VER: 21.1.8
+  LLVM_SHA256: 4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 4G
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: 工具
+        run: brew install ninja ccache 2>&1 | tail -2; xcodebuild -version; sysctl -n hw.ncpu
+      - uses: actions/cache/restore@v4
+        with: { path: .ccache, key: "ccache-llvm-ios-${{ github.run_id }}", restore-keys: "ccache-llvm-ios-" }
+      - name: 下载 LLVM 源码（校验 SHA-256）
+        run: |
+          curl -sSL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VER/llvm-project-$LLVM_VER.src.tar.xz
+          echo "$LLVM_SHA256  llvm.tar.xz" | shasum -a 256 -c
+          tar -xf llvm.tar.xz llvm-project-$LLVM_VER.src/{llvm,clang,lld,cmake,third-party,libunwind}
+          mv llvm-project-$LLVM_VER.src src && rm llvm.tar.xz
+      - name: 本机 tablegen（交叉编译要用）
+        run: |
+          cmake -G Ninja -S src/llvm -B native -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang -DLLVM_TARGETS_TO_BUILD=AArch64 \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache > /dev/null
+          ninja -C native llvm-tblgen clang-tblgen llvm-min-tblgen 2>&1 | tail -2
+      - name: iPhone 版 LLVM / clang / lld 静态库
+        run: |
+          cmake -G Ninja -S src/llvm -B ios -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_DEFAULT_TARGET_TRIPLE=arm64-apple-ios15.0 \
+            -DLLVM_TABLEGEN=$PWD/native/bin/llvm-tblgen -DCLANG_TABLEGEN=$PWD/native/bin/clang-tblgen -DLLVM_NATIVE_TOOL_DIR=$PWD/native/bin \
+            -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_TOOLS=ON -DCLANG_BUILD_TOOLS=OFF -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_UTILS=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_PLUGINS=OFF -DLLVM_ENABLE_BINDINGS=OFF -DCLANG_ENABLE_ARCMT=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+            -DCLANG_PLUGIN_SUPPORT=OFF -DLLVM_ENABLE_BACKTRACES=OFF -DLLVM_ENABLE_CRASH_OVERRIDES=OFF -DLLVM_ENABLE_THREADS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache 2>&1 | tail -3
+          ninja -C ios clangDriver clangFrontendTool clangCodeGen lldMachO lldCommon clang-resource-headers 2>&1 | grep -E "FAILED|error:|^\[[0-9]+/[0-9]+\] Linking" | tail -30
+          ls ios/lib/*.a | wc -l
+      - uses: actions/cache/save@v4
+        if: always()
+        with: { path: .ccache, key: "ccache-llvm-ios-${{ github.run_id }}" }
+      - name: 合成 nxcc.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          D=src/clang/tools/driver
+          INC="-Isrc/llvm/include -Iios/include -Isrc/clang/include -Iios/tools/clang/include -Isrc/lld/include -Iios/tools/lld/include"
+          mkdir -p o out
+          for f in nxcc/nxcc.cpp $D/driver.cpp $D/cc1_main.cpp $D/cc1as_main.cpp; do
+            xcrun -sdk iphoneos clang++ -c -arch arm64 -miphoneos-version-min=15.0 -std=c++17 -O2 -fno-rtti -fvisibility=hidden $INC -o o/$(basename $f .cpp).o $f
+          done
+          xcrun -sdk iphoneos clang++ -dynamiclib -arch arm64 -miphoneos-version-min=15.0 -o out/nxcc.dylib -install_name @rpath/nxcc.dylib \
+            o/*.o ios/lib/*.a -Wl,-dead_strip -Wl,-exported_symbols_list,nxcc/exports.txt
+          strip -x out/nxcc.dylib
+          ls -la out; file out/nxcc.dylib; nm -gU out/nxcc.dylib; otool -L out/nxcc.dylib
+          mkdir -p out/clang-include && cp -R ios/lib/clang/*/include/. out/clang-include/
+          du -sh out/*
+      - uses: actions/upload-artifact@v4
+        with: { name: nxcc-ios, path: out/ }

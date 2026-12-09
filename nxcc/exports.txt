@@ -1,0 +1,3 @@
+_nxcc_clang
+_nxcc_ld64
+_nxcc_version

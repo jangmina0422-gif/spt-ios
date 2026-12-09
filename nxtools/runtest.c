@@ -22,7 +22,7 @@ static void *th(void *arg) {
         char *av[] = {"dmsh_xlate", "--source-sha", NULL};
         int rc = xlate(2, av, o, e);
         char *s = slurp(o);
-        if (rc != 0 || strncmp(s, "69ee87c9a9865ab7", 16) != 0 || strlen(s) > 18) { bad++; fprintf(stderr, "thread %ld run %d: rc %d out [%s]\n", id, i, rc, s); }
+        if (rc != 0 || strncmp(s, "45dcea8209084b41", 16) != 0 || strlen(s) > 18) { bad++; fprintf(stderr, "thread %ld run %d: rc %d out [%s]\n", id, i, rc, s); }
     }
     return (void *)(long)bad;
 }

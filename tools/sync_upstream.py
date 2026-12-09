@@ -10,7 +10,7 @@ DST = os.path.join(ROOT, 'upstream', 'nxnative')
 PARTS = ['LICENSE', 'scripts', 'dm', '.engine-id', '.upstream-ref']
 SKIP_DIRS = {'__pycache__', 'gen', 'tests', 'bin', 'obj', 'android', '.git', '.vs'}
 SKIP_EXT = ('.a', '.dll', '.so', '.exe', '.pdb', '.dylib', '.nupkg', '.keys', '.DS_Store', '.pyc', '.ipa', '.nsp', '.xci')
-SKIP_FILES = {('dmsh_xlate_bin', 'dmsh_xlate'), ('spirv_cross_bin', 'spirv-cross')}   # Mac executables: the app runs nxtools.dylib / nxspirv.dylib (nxios.ipa.setup writes placeholders)
+SKIP_FILES = {('dmsh_xlate_bin', 'dmsh_xlate'), ('spirv_cross_bin', 'spirv-cross'), ('nx_extract_bin', 'nx_extract')}   # Mac executables: the app runs nxtools.dylib / nxspirv.dylib (nxios.ipa.setup writes placeholders)
 def ignore(d, names):
     return [x for x in names if x in SKIP_DIRS or x.endswith(SKIP_EXT) or '.orig' in x or (os.path.basename(d), x) in SKIP_FILES
             or 'keys' in x.lower() and not x.endswith(('.py', '.md', '.h', '.c', '.m', '.swift', '.tsv'))]

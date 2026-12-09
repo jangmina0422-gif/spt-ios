@@ -39,8 +39,8 @@ jobs:
             -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_UTILS=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
             -DLLVM_ENABLE_PLUGINS=OFF -DLLVM_ENABLE_BINDINGS=OFF -DCLANG_ENABLE_ARCMT=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
             -DCLANG_PLUGIN_SUPPORT=OFF -DLLVM_ENABLE_BACKTRACES=OFF -DLLVM_ENABLE_CRASH_OVERRIDES=OFF -DLLVM_ENABLE_THREADS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache 2>&1 | tail -3
-          ninja -C ios clangDriver clangFrontendTool clangCodeGen lldMachO lldCommon clang-resource-headers 2>&1 | grep -E "FAILED|error:|^\[[0-9]+/[0-9]+\] Linking" | tail -30
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache > ios-config.log 2>&1 || { grep -B2 -A12 "CMake Error" ios-config.log | head -80; tail -20 ios-config.log; exit 1; }
+          ninja -C ios clangDriver clangFrontendTool clangCodeGen lldMachO lldCommon clang-resource-headers > ios-build.log 2>&1 || { grep -A15 FAILED ios-build.log | head -80; exit 1; }
           ls ios/lib/*.a | wc -l
       - uses: actions/cache/save@v4
         if: always()

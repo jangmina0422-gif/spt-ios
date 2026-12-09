@@ -50,6 +50,7 @@ final class Model: ObservableObject {
     // 高级（电脑端没有界面，脚本本身有的选项）
     @Published var keepExtracted: Bool { didSet { s_keep = keepExtracted } }
     @Published var extraEnv: String { didSet { s_env = extraEnv } }
+    @Published var quickStart: Bool { didSet { s_quick = quickStart } }       // 点游戏直接开始，用记住的选项，不再弹出确认页
 
     @Saved("ipaDirect") private var s_ipaDirect = false
     @Saved("showFPS") private var s_showFPS = true
@@ -64,6 +65,7 @@ final class Model: ObservableObject {
     @Saved("outInGame") private var s_outInGame = false
     @Saved("keep") private var s_keep = true
     @Saved("env") private var s_env = ""
+    @Saved("quick") private var s_quick = false
 
     let fm = FileManager.default
     var docs: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
@@ -76,10 +78,10 @@ final class Model: ObservableObject {
 
     init() {
         ipaDirect = false; showFPS = true; openShare = true; lang = "zh-Hans"; langFallback = true; allowDamaged = false
-        makeFolder = true; copyIcon = true; renameFolder = true; saveLog = true; outInGame = false; keepExtracted = true; extraEnv = ""
+        makeFolder = true; copyIcon = true; renameFolder = true; saveLog = true; outInGame = false; keepExtracted = true; extraEnv = ""; quickStart = false
         ipaDirect = s_ipaDirect; showFPS = s_showFPS; openShare = s_openShare; lang = s_lang; langFallback = s_langFallback; allowDamaged = s_allowDamaged
         makeFolder = s_makeFolder; copyIcon = s_copyIcon; renameFolder = s_renameFolder; saveLog = s_saveLog; outInGame = s_outInGame
-        keepExtracted = s_keep; extraEnv = s_env
+        keepExtracted = s_keep; extraEnv = s_env; quickStart = s_quick
         if !gameLanguages.contains(where: { $0.0 == lang }) { lang = "zh-Hans" }
         ensureDocs(); scan()
     }
@@ -133,6 +135,18 @@ final class Model: ObservableObject {
         }
         return e
     }
+
+    // 每个游戏自己的选项（应用名、Bundle ID、打包的版本）：按游戏 ID 记住（文件夹改名后也认得），认不出 ID 时按文件夹名
+    struct GameOpts: Codable { var name = ""; var bundleID = ""; var package = "" }
+    func gameKey(_ game: URL) -> String { "game." + (describe(game).tid ?? game.lastPathComponent) }
+    func gameOpts(_ game: URL) -> GameOpts {
+        guard let d = UserDefaults.standard.data(forKey: gameKey(game)), let o = try? JSONDecoder().decode(GameOpts.self, from: d) else { return GameOpts() }
+        return o
+    }
+    func saveGameOpts(_ game: URL, _ o: GameOpts) {
+        if let d = try? JSONEncoder().encode(o) { UserDefaults.standard.set(d, forKey: gameKey(game)) }
+    }
+    func startRemembered(_ game: URL) { let o = gameOpts(game); start(game, name: o.name, bundleID: o.bundleID, package: o.package) }
 
     func outURL(_ game: URL) -> URL {
         (outInGame ? game : docs).appendingPathComponent(game.lastPathComponent + ".ipa")
@@ -308,8 +322,10 @@ struct ContentView: View {
                     Button { m.openInFiles() } label: { Label("打开本 App 的文件夹", systemImage: "folder") }
                     if m.games.isEmpty { Text("还没有游戏。把 NSP 放进本 App 的文件夹（每个游戏一个文件夹，更新和 DLC 放在一起），再下拉刷新。").font(.footnote) }
                     ForEach(m.games, id: \.self) { g in
-                        Button { picked = g } label: { Label(g.lastPathComponent, systemImage: "gamecontroller") }
+                        Button { if m.quickStart { m.startRemembered(g) } else { picked = g } } label: { Label(g.lastPathComponent, systemImage: "gamecontroller") }
                             .disabled(m.running || !m.keysOK)
+                            .contextMenu { Button { picked = g } label: { Label("选项…", systemImage: "slider.horizontal.3") } }
+                            .swipeActions { Button("选项") { picked = g }.tint(.blue) }
                     }
                 } header: { Text("游戏") } footer: {
                     if !m.free.isEmpty { Text("剩余空间：\(m.free)（一个游戏大约要 NSP 大小的 3 倍）") }
@@ -415,6 +431,12 @@ struct SettingsView: View {
                 Text("文件夹改成游戏名：读游戏自带的名字，简体 → 繁体 → 英文 → 日文；做好的 IPA 也用这个名字。")
             }
             Section {
+                Toggle("点游戏直接开始（不再弹出确认页）", isOn: $m.quickStart)
+            } header: { Text("记住选择") } footer: {
+                Text("这里所有选项都会自动记住，下次打开还是上次的选择。每个游戏的应用名、Bundle ID、打包的版本也按游戏分别记住。"
+                     + "打开「点游戏直接开始」后，点游戏就用记住的选项马上开始；想改某个游戏的选项：在游戏上左滑点「选项」，或长按。")
+            }
+            Section {
                 Toggle("保留解包文件（下次转换同一游戏更快）", isOn: $m.keepExtracted)
                 TextEditor(text: $m.extraEnv).font(.system(.footnote, design: .monospaced)).frame(minHeight: 70)
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -457,6 +479,9 @@ struct StartView: View {
                 Section {
                     TextField("默认：文件夹里最新的版本，例如 v327680、v0", text: $package).autocorrectionDisabled().textInputAutocapitalization(.never)
                 } header: { Text("打包的版本") }
+                Section {
+                    Toggle("记住，下次点游戏直接开始", isOn: $m.quickStart)
+                } footer: { Text("这个游戏的应用名、Bundle ID、打包的版本会记住。以后要改：在游戏上左滑点「选项」，或到「移植设置」里关掉。") }
                 Section("将这样做") {
                     Text("打开 App 时：\(m.ipaDirect ? "直接进游戏" : "先显示启动器设置")；显示帧率：\(m.showFPS ? "开" : "关")")
                     Text("游戏语言：\(gameLanguages.first { $0.0 == m.lang }?.1 ?? m.lang)\(m.langFallback ? "（不支持时换繁体中文 / 默认）" : "")")
@@ -465,11 +490,17 @@ struct StartView: View {
             }
             .navigationTitle(game.lastPathComponent)
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear { info = m.describe(game) }
+            .onAppear {
+                info = m.describe(game)
+                let o = m.gameOpts(game); name = o.name; bundleID = o.bundleID; package = o.package
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("开始") { m.start(game, name: name, bundleID: bundleID, package: package); dismiss() }.disabled(m.running || !m.keysOK)
+                    Button("开始") {
+                        m.saveGameOpts(game, .init(name: name, bundleID: bundleID, package: package))
+                        m.start(game, name: name, bundleID: bundleID, package: package); dismiss()
+                    }.disabled(m.running || !m.keysOK)
                 }
             }
         }

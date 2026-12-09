@@ -1,0 +1,24 @@
+<!-- iPhone 版工具库：nx_extract（解包）和 dmsh_xlate（着色器翻译）合成一个 NativeAOT 动态库，App 在进程内调用 nx_extract_main / dmsh_xlate_main -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AssemblyName>nxtools</AssemblyName>
+    <RyuSrc>$(MSBuildThisFileDirectory)../third_party/ryujinx</RyuSrc>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="LibHac" Version="0.19.0" />
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj" />
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Common/Ryujinx.Common.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 翻译器的 source-sha 校验的是原始源码：内嵌未修改的原文件 -->
+    <EmbeddedResource Include="orig/Program.cs" LogicalName="src0" />
+    <EmbeddedResource Include="orig/dmsh_xlate.csproj" LogicalName="src1" />
+    <Compile Remove="orig/**" />
+  </ItemGroup>
+</Project>

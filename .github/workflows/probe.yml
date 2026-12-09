@@ -1,0 +1,26 @@
+# 验证：nx_extract + 着色器翻译器能否编成 iPhone 用的 NativeAOT 动态库
+name: probe-nxtools
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - name: Mac 版（拿来测试功能）
+        run: |
+          dotnet publish nxtools/nxtools.csproj -c Release -r osx-arm64 -p:NativeLib=Shared -o out-mac 2>&1 | grep -E "error|warn IL|->" | tail -40
+          clang -o harness nxtools/harness.c
+          echo "== xlate --source-sha (应为 69ee87c9a9865ab7)"; ./harness out-mac/nxtools.dylib xlate --source-sha; echo "rc=$?"
+          echo "== nx_extract 无参数（应打印用法，rc=2）"; ./harness out-mac/nxtools.dylib extract; echo "rc=$?"
+      - name: iPhone 版
+        run: |
+          dotnet publish nxtools/nxtools.csproj -c Release -r ios-arm64 -p:NativeLib=Shared -o out-ios 2>&1 | grep -E "error|->" | tail -40
+          ls -la out-ios
+          file out-ios/*.dylib
+          nm -gU out-ios/nxtools.dylib | grep -E "nx_extract_main|dmsh_xlate_main"
+          otool -L out-ios/nxtools.dylib
+      - uses: actions/upload-artifact@v4
+        with: { name: nxtools-ios, path: out-ios/ }

@@ -1,6 +1,8 @@
 bin/
 obj/
 out*/
+__pycache__/
+*.pyc
 *.keys
 *.nsp
 *.xci

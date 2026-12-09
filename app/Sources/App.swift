@@ -97,10 +97,10 @@ final class Model: ObservableObject {
     init() {
         ipaDirect = false; showFPS = true; openShare = true; lang = "zh-Hans"; langFallback = true; allowDamaged = false
         makeFolder = true; copyIcon = true; renameFolder = true; saveLog = true; outInGame = false; keepExtracted = true; extraEnv = ""; quickStart = false
+        romfs = "separate"; menuOn = true; menuButton = "normal"; menuLang = "auto"; bcCPU = true; motion = true; shaderFiles = false; cheats = false
         ipaDirect = s_ipaDirect; showFPS = s_showFPS; openShare = s_openShare; lang = s_lang; langFallback = s_langFallback; allowDamaged = s_allowDamaged
         makeFolder = s_makeFolder; copyIcon = s_copyIcon; renameFolder = s_renameFolder; saveLog = s_saveLog; outInGame = s_outInGame
         keepExtracted = s_keep; extraEnv = s_env; quickStart = s_quick
-        romfs = "separate"; menuOn = true; menuButton = "normal"; menuLang = "auto"; bcCPU = true; motion = true; shaderFiles = false; cheats = false
         romfs = s_romfs; menuOn = s_menuOn; menuButton = s_menuButton; menuLang = s_menuLang; bcCPU = s_bcCPU; motion = s_motion; shaderFiles = s_shaderFiles; cheats = s_cheats
         if !gameLanguages.contains(where: { $0.0 == lang }) { lang = "zh-Hans" }
         ensureDocs(); scan()

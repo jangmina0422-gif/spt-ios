@@ -13,8 +13,8 @@ jobs:
         run: |
           dotnet publish nxtools/nxtools.csproj -c Release -r osx-arm64 -p:NativeLib=Shared -o out-mac 2>&1 | grep -E "error|warn IL|->" | tail -40
           clang -o harness nxtools/harness.c
-          echo "== xlate --source-sha (应为 69ee87c9a9865ab7)"; ./harness out-mac/nxtools.dylib xlate --source-sha; echo "rc=$?"
-          echo "== nx_extract 无参数（应打印用法，rc=2）"; ./harness out-mac/nxtools.dylib extract; echo "rc=$?"
+          echo "== xlate --source-sha (应为 69ee87c9a9865ab7)"; ./harness out-mac/nxtools.dylib xlate --source-sha && echo "rc=0" || echo "rc=$?"
+          echo "== nx_extract 无参数（应打印用法，rc=2）"; ./harness out-mac/nxtools.dylib extract || echo "rc=$?"
       - name: iPhone 版
         run: |
           dotnet publish nxtools/nxtools.csproj -c Release -r ios-arm64 -p:NativeLib=Shared -o out-ios 2>&1 | grep -E "error|->" | tail -40

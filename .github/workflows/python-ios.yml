@@ -66,11 +66,12 @@ jobs:
           LD="-F$FW -framework Python"
           python3.14 pyios/cross_ext.py crypto dl/pycryptodome-4.7.0 $SP $SUF -- $CC -- $LD
           python3.14 pyios/cross_ext.py lz4 dl/lz4-4.4.5 $SP $SUF -- $CC -- $LD
-          cmake -G Ninja -S dl/capstone-5.0.9/src -B cs -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=$MINOS \
-            -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON -DBUILD_SHARED_LIBS=ON -DCAPSTONE_BUILD_TESTS=OFF \
-            -DCAPSTONE_BUILD_CSTOOL=OFF -DCAPSTONE_BUILD_STATIC=OFF > /dev/null; ninja -C cs capstone > cs.log 2>&1 || { grep -B2 -A8 -E "error|FAILED" cs.log | head -50; exit 1; }
-          cp -R dl/capstone-5.0.9/capstone $SP/ && rm -rf $SP/capstone/lib && mkdir -p $SP/capstone/lib && cp cs/libcapstone*.dylib $SP/capstone/lib/
-          find $SP -name "*.so" -o -name "*.dylib" | wc -l; file $SP/capstone/lib/*.dylib | head -3; du -sh $SP
+          # capstone：移植只用 ARM64 反汇编，直接用 clang 编 ARM64 部分；iPhone 上 sys.platform 是 ios，绑定会找 libcapstone.so
+          C=dl/capstone-5.0.9/src
+          cp -R dl/capstone-5.0.9/capstone $SP/ && rm -rf $SP/capstone/lib && mkdir -p $SP/capstone/lib
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=$MINOS -O2 -fPIC -dynamiclib -install_name @rpath/libcapstone.so \
+            -DCAPSTONE_HAS_ARM64 -DCAPSTONE_USE_SYS_DYN_MEM -I$C/include -I$C $C/*.c $C/arch/AArch64/*.c -o $SP/capstone/lib/libcapstone.so
+          find $SP -name "*.so" -o -name "*.dylib" | wc -l; file $SP/capstone/lib/* | head -3; du -sh $SP
       - name: 打包
         run: |
           tar -czf python-ios.tar.gz py-ios site-packages

@@ -40,6 +40,14 @@ final class Model: ObservableObject {
     @Published var ipaDirect: Bool { didSet { s_ipaDirect = ipaDirect } }        // 打开 App 直接进游戏（DM_LAUNCHER=0）
     @Published var showFPS: Bool { didSet { s_showFPS = showFPS } }
     @Published var openShare: Bool { didSet { s_openShare = openShare } }        // 做完打开分享（交给签名工具）
+    @Published var romfs: String { didSet { s_romfs = romfs } }                   // separate 外置 / bundle 打进 IPA（--romfs）
+    @Published var menuOn: Bool { didSet { s_menuOn = menuOn } }                  // 游戏内菜单按钮（关 = DM_MENU_BUTTON=off）
+    @Published var menuButton: String { didSet { s_menuButton = menuButton } }    // normal / dim / fade
+    @Published var menuLang: String { didSet { s_menuLang = menuLang } }          // 菜单语言：auto / zh / en / … / off
+    @Published var bcCPU: Bool { didSet { s_bcCPU = bcCPU } }                     // DM_TEX_BC_CPU=1
+    @Published var motion: Bool { didSet { s_motion = motion } }                  // --motion / --no-motion
+    @Published var shaderFiles: Bool { didSet { s_shaderFiles = shaderFiles } }   // --shader-files
+    @Published var cheats: Bool { didSet { s_cheats = cheats } }                  // --fetch-cheats
     // 通用与步骤
     @Published var lang: String { didSet { s_lang = lang } }
     @Published var langFallback: Bool { didSet { s_langFallback = langFallback } }
@@ -57,6 +65,14 @@ final class Model: ObservableObject {
     @Saved("ipaDirect") private var s_ipaDirect = false
     @Saved("showFPS") private var s_showFPS = true
     @Saved("openShare") private var s_openShare = true
+    @Saved("romfs") private var s_romfs = "separate"
+    @Saved("menuOn") private var s_menuOn = true
+    @Saved("menuButton") private var s_menuButton = "normal"
+    @Saved("menuLang") private var s_menuLang = "auto"
+    @Saved("bcCPU") private var s_bcCPU = true
+    @Saved("motion") private var s_motion = true
+    @Saved("shaderFiles") private var s_shaderFiles = false
+    @Saved("cheats") private var s_cheats = false
     @Saved("lang") private var s_lang = "zh-Hans"
     @Saved("langFallback") private var s_langFallback = true
     @Saved("allowDamaged") private var s_allowDamaged = false
@@ -84,6 +100,8 @@ final class Model: ObservableObject {
         ipaDirect = s_ipaDirect; showFPS = s_showFPS; openShare = s_openShare; lang = s_lang; langFallback = s_langFallback; allowDamaged = s_allowDamaged
         makeFolder = s_makeFolder; copyIcon = s_copyIcon; renameFolder = s_renameFolder; saveLog = s_saveLog; outInGame = s_outInGame
         keepExtracted = s_keep; extraEnv = s_env; quickStart = s_quick
+        romfs = "separate"; menuOn = true; menuButton = "normal"; menuLang = "auto"; bcCPU = true; motion = true; shaderFiles = false; cheats = false
+        romfs = s_romfs; menuOn = s_menuOn; menuButton = s_menuButton; menuLang = s_menuLang; bcCPU = s_bcCPU; motion = s_motion; shaderFiles = s_shaderFiles; cheats = s_cheats
         if !gameLanguages.contains(where: { $0.0 == lang }) { lang = "zh-Hans" }
         ensureDocs(); scan()
     }
@@ -150,6 +168,13 @@ final class Model: ObservableObject {
     // 写进游戏 IPA 的 dm/env.txt 的开关（游戏启动时读取）
     func envLines() -> [String] {
         var e: [String] = []
+        // 和电脑端 ipa_env_text 一样：菜单文字（NX2Apple 的 l10n.ios_env_file_text，含 BC 那一行），再菜单按钮、启动器
+        let ml = effectiveMenuLang()
+        if ml != "off", let t = menuText[ml] {
+            if bcCPU { e.append("DM_TEX_BC_CPU=1") }
+            e += t.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        } else if bcCPU { e.append("DM_TEX_BC_CPU=1") }
+        if !menuOn { e.append("DM_MENU_BUTTON=off") } else if menuButton != "normal" { e.append("DM_MENU_BUTTON=\(menuButton)") }
         if ipaDirect { e.append("DM_LAUNCHER=0") }
         for raw in extraEnv.split(whereSeparator: \.isNewline) {
             let l = raw.trimmingCharacters(in: .whitespaces)
@@ -157,6 +182,19 @@ final class Model: ObservableObject {
         }
         return e
     }
+
+    func effectiveMenuLang() -> String {   // 电脑端 menu_lang：auto = 跟着游戏语言
+        if menuLang != "auto" { return menuLang }
+        let g = lang.lowercased()
+        if g == "pt-br" { return "pt-br" }
+        return ["zh", "ja", "ko", "de", "fr", "es", "it", "sv"].first { g.hasPrefix($0) } ?? "en"
+    }
+    // 菜单文字：nxios/menu_l10n.json（从 NX2Apple 的 l10n.ios_env_file_text 生成）
+    lazy var menuText: [String: String] = {
+        let u = URL(fileURLWithPath: Bundle.main.bundlePath).appendingPathComponent("pyios/nxios/menu_l10n.json")
+        guard let d = try? Data(contentsOf: u), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { return [:] }
+        return o
+    }()
 
     // 每个游戏自己的选项（应用名、Bundle ID、打包的版本）：按游戏 ID 记住（文件夹改名后也认得），认不出 ID 时按文件夹名
     struct GameOpts: Codable { var name = ""; var bundleID = ""; var package = "" }
@@ -179,7 +217,11 @@ final class Model: ObservableObject {
         let out = outURL(game)
         let log = game.appendingPathComponent("打包日志.txt")
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
-        var args = [showFPS ? "--show-fps" : "--no-show-fps", keepExtracted ? "--keep-extracted" : "--no-keep-extracted"]
+        // 外置游戏数据要留着解包出来的 RomFS.img（它就是要拷进游戏 App 的 romfs.img）
+        var args = [showFPS ? "--show-fps" : "--no-show-fps", (keepExtracted || romfs == "separate") ? "--keep-extracted" : "--no-keep-extracted",
+                    "--romfs", romfs, motion ? "--motion" : "--no-motion"]
+        if shaderFiles { args.append("--shader-files") }
+        if cheats { args.append("--fetch-cheats") }
         if allowDamaged { args.append("--allow-damaged") }
         let n = name.trimmingCharacters(in: .whitespaces), b = bundleID.trimmingCharacters(in: .whitespaces), p = package.trimmingCharacters(in: .whitespaces)
         if !n.isEmpty { args += ["--app-name", n] }
@@ -217,8 +259,9 @@ final class Model: ObservableObject {
 
     // 收尾：放游戏图标、文件夹改成游戏名、日志、打开分享（同电脑端的「收尾」）
     private func finish(game: URL, ipa: URL, log: URL, resultFile: URL) {
-        var name = "", icon = ""
-        if let d = try? Data(contentsOf: resultFile), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] { name = o["name"] ?? ""; icon = o["icon"] ?? "" }
+        var name = "", icon = "", romfsImg = ""
+        if let d = try? Data(contentsOf: resultFile), let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] { name = o["name"] ?? ""; icon = o["icon"] ?? ""; romfsImg = o["romfs"] ?? "" }
+        let gamePath = game.standardizedFileURL.path
         var folder = game, ipa = ipa
         if copyIcon, !icon.isEmpty {
             let dst = folder.appendingPathComponent("icon.jpg"); try? fm.removeItem(at: dst); try? fm.copyItem(atPath: icon, toPath: dst.path)
@@ -236,6 +279,17 @@ final class Model: ObservableObject {
         if renameFolder, let clean {
             let ni = ipa.deletingLastPathComponent().appendingPathComponent(clean + ".ipa")
             if ni != ipa, !fm.fileExists(atPath: ni.path), (try? fm.moveItem(at: ipa, to: ni)) != nil { ipa = ni }
+        }
+        // 外置游戏数据：和电脑端一样，在 IPA 旁边建「<名字>-romfs」，里面硬链接 romfs.img（不占空间）
+        if romfs == "separate", !romfsImg.isEmpty {
+            var src = romfsImg
+            if src.hasPrefix(gamePath + "/") { src = folder.path + String(src.dropFirst(gamePath.count)) }   // 文件夹改过名
+            let rd = ipa.deletingLastPathComponent().appendingPathComponent(ipa.deletingPathExtension().lastPathComponent + "-romfs")
+            let dst = rd.appendingPathComponent("romfs.img")
+            try? fm.createDirectory(at: rd, withIntermediateDirectories: true); try? fm.removeItem(at: dst)
+            if (try? fm.linkItem(atPath: src, toPath: dst.path)) != nil || (try? fm.copyItem(atPath: src, toPath: dst.path)) != nil {
+                add("外置数据：\(rd.lastPathComponent)/romfs.img —— 装好游戏后，用“文件”把它拷进该游戏 App 的文件夹（和 env.txt 同一层）")
+            } else { add("没能放出 romfs.img：\(src)", red: true) }
         }
         result = "完成：\(ipa.lastPathComponent)"
         if openShare { shareIPA = ipa }
@@ -327,6 +381,9 @@ func cleanName(_ s: String) -> String? {   // 同电脑端 clean_name：去掉�
 }
 
 // 电脑端的语言列表（core.LANGS）
+// 游戏内菜单语言（电脑端 MENU_LANGS，NX2Apple 的 10 种）
+let menuLanguages = [("auto", "跟随游戏语言"), ("zh", "简体中文"), ("en", "English"), ("ja", "日本語"), ("ko", "한국어"), ("de", "Deutsch"),
+                     ("fr", "Français"), ("es", "Español"), ("it", "Italiano"), ("sv", "Svenska"), ("pt-br", "Português (Brasil)"), ("off", "不设置（引擎默认英文）")]
 let gameLanguages = [("zh-Hans", "简体中文"), ("zh-Hant", "繁體中文"), ("ja", "日本語"), ("en-US", "English (US)"), ("en-GB", "English (UK)"),
                      ("ko", "한국어"), ("fr", "Français"), ("de", "Deutsch"), ("es", "Español"), ("it", "Italiano")]
 
@@ -406,7 +463,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 extension URL: @retroactive Identifiable { public var id: String { absoluteString } }
 
-// 电脑端有、手机上的引擎（nxnative）还没有的选项：灰着显示，换成 NX2Apple 引擎后打开
+// 电脑端有、手机上做不了的选项：灰着显示，右边写原因
 struct Pending: View {
     let title: String; let value: String?
     init(_ title: String, _ value: String? = nil) { self.title = title; self.value = value }
@@ -425,26 +482,32 @@ struct SettingsView: View {
         Form {
             Section {
                 Toggle("打开 App 直接进游戏（不显示启动器设置页面）", isOn: $m.ipaDirect)
-                Pending("游戏数据", "打进 IPA")
-                Pending("开启游戏内菜单按钮")
-                Pending("菜单按钮")
-                Pending("菜单语言")
-                Pending("BC 贴图用 CPU 解码（A14 等老设备）")
+                Picker("游戏数据", selection: $m.romfs) {
+                    Text("外置（romfs.img 单独放，IPA 小）").tag("separate")
+                    Text("打进 IPA（一个文件，很大）").tag("bundle")
+                }
+                Toggle("开启游戏内菜单按钮", isOn: $m.menuOn)
+                Picker("菜单按钮", selection: $m.menuButton) {
+                    Text("一直显示").tag("normal"); Text("半透明（不碰时 25%）").tag("dim"); Text("触摸屏幕时才显示").tag("fade")
+                }.disabled(!m.menuOn)
+                Picker("菜单语言", selection: $m.menuLang) { ForEach(menuLanguages, id: \.0) { Text($0.1).tag($0.0) } }
+                Toggle("BC 贴图用 CPU 解码（A14 等老设备）", isOn: $m.bcCPU)
                 Toggle("显示帧率", isOn: $m.showFPS)
-                Pending("体感（陀螺仪）")
-                Pending("着色器库拆成小文件（AltServer 用）")
-                Pending("下载公开金手指并打进去")
+                Toggle("体感（陀螺仪）", isOn: $m.motion)
+                Toggle("着色器库拆成小文件（AltServer 用）", isOn: $m.shaderFiles)
+                Toggle("下载公开金手指并打进去", isOn: $m.cheats)
                 Toggle("做完打开分享（交给签名工具，例如万能签）", isOn: $m.openShare)
             } header: { Text("iOS · IPA") } footer: {
                 Text((m.ipaDirect ? "点开 App 就开始游戏，用上次的选择或游戏默认设置（DM_LAUNCHER=0）。以后想要设置页：在该游戏 App 的文件夹放 env.txt，写一行 DM_LAUNCHER=1。"
                                   : "先显示启动器设置页面，可以调帧率、主机模式、渲染倍率、震动等，再点开始。")
-                     + "\n灰色的几项电脑端有，手机上的转换引擎还没有，正在换成电脑端用的 NX2Apple 引擎，换好一项打开一项。应用名和 Bundle ID 在点游戏后填写。")
+                     + (m.romfs == "separate" ? "\n外置：IPA 里没有游戏数据，做完在 IPA 旁边的「<名字>-romfs」里有 romfs.img，装好游戏后用“文件”拷进该游戏 App 的文件夹。" : "\n打进 IPA：一个文件装好就能玩，但大游戏的 IPA 可能大到装不上。")
+                     + "\n应用名和 Bundle ID 在点游戏后填写。")
             }
             Section {
                 Picker("游戏语言", selection: $m.lang) { ForEach(gameLanguages, id: \.0) { Text("\($0.1)  (\($0.0))").tag($0.0) } }
                 Toggle("不支持时自动换繁体中文，再不行用默认", isOn: $m.langFallback)
                 Toggle("允许损坏文件（强行打包，可能闪退）", isOn: $m.allowDamaged)
-                Pending("打 A14 补丁（NX2Apple 引擎）")
+                Pending("打 A14 补丁（NX2Apple 引擎）", "需要 apply_a14.py")
                 Toggle("单个游戏文件：新建文件夹并移进去", isOn: $m.makeFolder)
                 Toggle("放游戏图标（icon.jpg）", isOn: $m.copyIcon)
                 Toggle("文件夹改成游戏名", isOn: $m.renameFolder)
@@ -510,6 +573,7 @@ struct StartView: View {
                 } footer: { Text("这个游戏的应用名、Bundle ID、打包的版本会记住。以后要改：在游戏上左滑点「选项」，或到「移植设置」里关掉。") }
                 Section("将这样做") {
                     Text("打开 App 时：\(m.ipaDirect ? "直接进游戏" : "先显示启动器设置")；显示帧率：\(m.showFPS ? "开" : "关")")
+                    Text("游戏数据：\(m.romfs == "separate" ? "外置（另给 romfs.img）" : "打进 IPA")；体感：\(m.motion ? "开" : "关")\(m.cheats ? "；带金手指" : "")")
                     Text("游戏语言：\(gameLanguages.first { $0.0 == m.lang }?.1 ?? m.lang)\(m.langFallback ? "（不支持时换繁体中文 / 默认）" : "")")
                     Text("IPA 放在：\(m.outInGame ? "游戏文件夹里" : "App 文件夹最上层")\(m.openShare ? "；做完打开分享" : "")")
                 }.font(.footnote)

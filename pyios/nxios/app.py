@@ -62,7 +62,7 @@ def _nacp_name(path):
     return ''
 
 
-def _result(nsp_dir, out):   # what the app needs after a build: the game's name (to rename the folder) and its icon (to put in the folder)
+def _result(nsp_dir, out):   # what the app needs after a build: the game's name (to rename the folder), its icon (to put in the folder), the game data image (--romfs separate)
     import glob
     vs = []
     for d in glob.glob(os.path.join(nsp_dir, '*_build')):
@@ -74,7 +74,8 @@ def _result(nsp_dir, out):   # what the app needs after a build: the game's name
         if not name and os.path.isfile(os.path.join(v, 'control.nacp')): name = _nacp_name(os.path.join(v, 'control.nacp'))
     for v in vs[::-1]:
         if os.path.isfile(os.path.join(v, 'icon.jpg')): icon = os.path.join(v, 'icon.jpg'); break
-    with open(out, 'w', encoding='utf-8') as f: json.dump({'name': name, 'icon': icon}, f, ensure_ascii=False)
+    romfs = next((os.path.join(v, 'RomFS.img') for v in vs[::-1] if os.path.isfile(os.path.join(v, 'RomFS.img'))), '')   # --romfs separate: the image the game app takes as Documents/romfs.img
+    with open(out, 'w', encoding='utf-8') as f: json.dump({'name': name, 'icon': icon, 'romfs': romfs}, f, ensure_ascii=False)
 
 
 def run(path=None):

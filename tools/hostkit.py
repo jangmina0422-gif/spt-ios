@@ -6,7 +6,7 @@
 #   3. 只把用到的头文件和 .tbd 拷进 sdk/
 #   4. 第二遍：同一路径换成只含 sdk/ 的精简 SDK，按游戏编的源文件重新编译、重新链接：目标文件和可执行文件必须和第一遍逐字节相同
 # 用法: hostkit.py <dm 目录> <工具包输出目录> <LLVM 21 目录（含 bin/clang、bin/ld64.lld）>；GAME=参考游戏的配置（默认 0100346017304000）
-import glob, hashlib, json, os, plistlib, shlex, shutil, subprocess, sys, tarfile
+import glob, hashlib, json, os, plistlib, re, shlex, shutil, subprocess, sys, tarfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pyios'))
 from nxios import host
 
@@ -128,18 +128,39 @@ def link(tag, extra=()):
     if msg.strip(): print(msg.strip()[-1500:])
     return out
 p1o = {s: p1[s][0] for s in p1}
+# iOS 27 SDK 的 .tbd 只写 arm64e / arm64e.x1：LLVM 21 的 ld64.lld 不认识 arm64e.x1，也不拿 arm64e 的存根链 arm64 程序（Apple 的 ld 会）。
+# 链接用的 .tbd 改写成 arm64（系统库在设备上本来就同时给 arm64 程序用）：第一遍链接从改写过的一份 .tbd 链，工具包里放的也是改写过的
+TBD = f'{W}/tbdsdk'
+def patch_tbd(t):
+    if not re.search(r'(?<![\w.])arm64-ios(?![\w-])', t):
+        return t.replace('arm64e.x1-ios', 'arm64-ios') if 'arm64e.x1-ios' in t else t.replace('arm64e-ios', 'arm64-ios')
+    return re.sub(r',\s*arm64e\.x1-ios|arm64e\.x1-ios\s*,\s*', '', t)
+ntbd = 0
+for root, dirs, files in os.walk(SDK):
+    for f in files:
+        if f.endswith('.tbd'):
+            src = os.path.join(root, f); dst = os.path.join(TBD, os.path.relpath(src, SDK))
+            try:
+                with open(src, encoding='utf-8') as h: t = h.read()
+            except (OSError, UnicodeDecodeError): continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, 'w', encoding='utf-8') as h: h.write(patch_tbd(t))
+            ntbd += 1
+for f in ('SDKSettings.json', 'SDKSettings.plist'): shutil.copy2(os.path.join(SDK, f), os.path.join(TBD, f))
+print(f'.tbd 改写成 arm64：{ntbd} 个')
+point(TBD)
 exe1 = link('p1', ['--reproduce', f'{W}/repro.tar'])
 with tarfile.open(f'{W}/repro.tar') as t:
     tbd = set()
     for n in t.getnames():
-        for pre in (LINK, SDK, os.path.realpath(SDK)):   # lld 可能记的是链接路径，也可能是解析后的真实路径
+        for pre in (LINK, TBD, os.path.realpath(TBD), SDK, os.path.realpath(SDK)):   # lld 可能记的是链接路径，也可能是解析后的真实路径
             k = n.find(pre + '/')
             if k >= 0: tbd.add(n[k + len(pre) + 1:]); break
 print(f'链接用到 SDK 文件 {len(tbd)} 个')
 
 # ---- 3. 精简 SDK
 for r in sorted(deps_all | tbd | {'SDKSettings.json', 'SDKSettings.plist'}):
-    s, d = os.path.join(SDK, r), os.path.join(kit, 'sdk', r)
+    s, d = os.path.join(TBD if r.endswith('.tbd') else SDK, r), os.path.join(kit, 'sdk', r)
     if os.path.isfile(s): os.makedirs(os.path.dirname(d), exist_ok=True); shutil.copy2(s, d)
     else: print('SDK 里没有（跳过）:', r)
 

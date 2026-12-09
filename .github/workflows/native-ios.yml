@@ -84,7 +84,7 @@ jobs:
         run: |
           ls -d /Applications/Xcode*.app; X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version
           cd upstream/nxnative/dm/host
-          make -j5 GAME=0100346017304000 dmhost > ../../../../host.log 2>&1 || { grep -E "error" ../../../../host.log | head -30; exit 1; }
+          make -j5 GAME=0100346017304000 dmhost > ../../../../host.log 2>&1 || { grep -E "error|Undefined|referenced from|ld: |duplicate symbol" ../../../../host.log | head -40; echo ----; tail -25 ../../../../host.log; exit 1; }
           ls -la dmhost; grep -c warning ../../../../host.log || true
       - name: 同样的源码按 iPhone 目标编 mtl_srclib.m 和 nvn_mtl.m（只编译不链接）
         run: |

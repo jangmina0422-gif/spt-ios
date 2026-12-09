@@ -3,8 +3,9 @@
 #   build.json   要按游戏编的源文件和参数（从 dm/host/Makefile 展开的编译命令得来）、链接参数、用到的 dm 文件的指纹
 #   sdk/         iPhone SDK 里实际用到的头文件和链接存根（.tbd）
 #   clang/       clang 自带头文件（-resource-dir）
-#   obj/         与游戏无关、已经编好的目标文件（含 Swift 写的启动设置界面 Launcher.o）
-#   lib/         libvpx.a、libclang_rt.ios.a
+#   obj/         与游戏无关、已经编好的目标文件（含第三方库 libvpx / dav1d / opus / spirv-cross，和 Swift 写的界面 DmSwift.o）
+#   gen/         引擎生成的与游戏无关的头文件（gen/msl-iphoneos：宿主自己的 Metal 着色器）
+#   lib/         libclang_rt.ios.a
 # 编译和链接都通过调用方给的 cc(argv) / ld(argv) 执行：手机上是 nxcc.dylib，云端核对时是官方 LLVM 21 的 clang / ld64.lld。
 # 两边用的是这里生成的同一套命令行。
 import hashlib, json, os
@@ -22,12 +23,19 @@ def check_sources(kit, dm, b=None):   # 工具包里预编的部分和手机上�
         if h != sha: bad.append(f'{rel} ({h} / {sha})')
     return bad
 
+def inc_dir(kit, dm, gen, d):   # build.json 的头文件路径：$GEN = 本游戏的 game_profile.h 目录，$KIT/… = 工具包里生成好的目录，其余是 dm 里的相对路径
+    if d == '$GEN': return gen
+    if d.startswith('$KIT/'): return os.path.join(kit, d[5:])
+    return os.path.join(dm, d)
+
 def compile_args(kit, b, dm, gen, src, obj, sysroot=None, extra=()):
     s = b['sources'].get(src, {})
     a = ['clang', '-target', b['target'], '-isysroot', sysroot or os.path.join(kit, 'sdk'), '-resource-dir', os.path.join(kit, 'clang')]
+    ext = src.rsplit('.', 1)[-1]
     a += b['cflags']
-    if src.endswith('.m'): a += b['objcflags']
-    for d in b['incs']: a.append('-I' + (gen if d == '$GEN' else os.path.join(dm, d)))
+    if 'lang' in b: a += b['lang'].get(ext, [])
+    elif ext == 'm': a += b.get('objcflags', [])
+    for d in b['incs']: a.append('-I' + inc_dir(kit, dm, gen, d))
     a += b['defs'] + s.get('flags', []) + list(extra)
     return a + ['-c', os.path.join(dm, src), '-o', obj]
 

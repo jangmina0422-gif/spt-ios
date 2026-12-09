@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # 云端（macOS + Xcode）生成 iPhone 宿主工具包，并用官方 LLVM 21（和手机上的 nxcc 同一版本）核对手机上那套编译链接能走通。
-#   1. 从 dm/host/Makefile 展开的编译命令得到源文件和参数（和 dm/ios/tools/gen_build.py 同样的做法），换成 iPhone 的设置（project.yml：iOS 26、-mcpu=apple-a18、ARC、-Os）
+#   1. 从 dm/host/Makefile 展开的编译命令得到源文件和参数（和 dm/ios/tools/gen_build.py 同样的做法），换成 iPhone 的设置（project.yml：iOS 26、-mcpu=apple-m1、ARC、-Os、C++17），第三方库（libvpx / dav1d / opus / spirv-cross）也在里面
 #   2. 第一遍：完整 iPhone SDK。全部源文件用 clang 21 编译（-MD 记下用到的头文件），依赖 game_profile.h 的归“按游戏编”，其余直接放进工具包；
-#      Launcher.swift 用 Xcode 的 swiftc 编；libvpx 编成静态库；用 ld64.lld 链接（--reproduce 记下用到的 .tbd，含间接引用的）
+#      ios/Sources 的 Swift 用 Xcode 的 swiftc 一起编（桥接头文件）；用 ld64.lld 链接（--reproduce 记下用到的 .tbd，含间接引用的）
 #   3. 只把用到的头文件和 .tbd 拷进 sdk/
 #   4. 第二遍：同一路径换成只含 sdk/ 的精简 SDK，按游戏编的源文件重新编译、重新链接：目标文件和可执行文件必须和第一遍逐字节相同
 # 用法: hostkit.py <dm 目录> <工具包输出目录> <LLVM 21 目录（含 bin/clang、bin/ld64.lld）>；GAME=参考游戏的配置（默认 0100346017304000）
@@ -32,30 +32,40 @@ shutil.rmtree(kit, ignore_errors=True); shutil.rmtree(W, ignore_errors=True)
 for d in ('obj', 'lib', 'sdk', 'clang'): os.makedirs(os.path.join(kit, d))
 os.makedirs(W)
 
-# ---- 1. 编译命令
-sh('make', '-s', '-C', H, 'game_profile', f'GAME={GAME}')
-lines = [shlex.split(l) for l in sh('make', '-s', '-n', '-B', '-C', H, 'dmhost', f'GAME={GAME}').splitlines() if l.lstrip().startswith('clang')]
-main = [t for t in lines if '-o' in t and t[t.index('-o') + 1] == 'dmhost']
-assert len(main) == 1, 'make -n 里找不到 dmhost 的编译命令'
-def rel(p): return os.path.relpath(os.path.normpath(os.path.join(H, p)), dm).replace(os.sep, '/')
-srcs, incs, defs = [], [], []
-for t in main[0]:
-    if t.startswith('-I'):
-        d = '$GEN' if os.path.normpath(os.path.join(H, t[2:])) == GEN else rel(t[2:])
-        if d not in incs: incs.append(d)
-    elif t.startswith('-D'): defs.append(t)
-    elif t.endswith(('.c', '.m', '.S')): srcs.append(rel(t))
-for s in srcs:   # gen_build.py：每个源文件所在的目录也进头文件路径
-    d = os.path.dirname(s)
-    if d not in incs: incs.append(d)
-vpx = [rel(t[t.index('-c') + 1]) for t in lines if '-c' in t and 'libvpx' in t[t.index('-c') + 1]]
-ios = [s for s in srcs if not os.path.splitext(os.path.basename(s))[0].endswith('_mac')]
-ios += sorted('ios/Sources/' + f for f in os.listdir(os.path.join(dm, 'ios', 'Sources')) if f.endswith(('.m', '.c')))
-b = {'version': 1, 'game_ref': GAME, 'target': 'arm64-apple-ios26.0', 'min_os': '26.0', 'sdk_version': SDKV,
-     'cflags': ['-Os', '-std=gnu11', '-mcpu=apple-a18', '-w', '-fno-color-diagnostics', '-DNS_BLOCK_ASSERTIONS=1', '-DOBJC_OLD_DISPATCH_PROTOTYPES=0'],
-     'objcflags': ['-fobjc-arc'], 'incs': incs, 'defs': defs, 'sources': {'host/main.c': {'flags': ['-Dmain=dm_main']}},
-     'game': [], 'kit_objs': [], 'libs': ['lib/libvpx.a', 'lib/libclang_rt.ios.a'], 'frameworks': [], 'ldlibs': ['-lSystem', '-lobjc'], 'dm_files': {}}
-print(f'源文件 {len(ios)}（Mac 专用的已去掉），libvpx {len(vpx)}，头文件路径 {len(incs)}，SDK {SDKV}')
+# ---- 1. 编译命令（和引擎的 dm/ios/tools/gen_build.py、compile_check.py 同样的做法：Xcode 工程里所有源文件共用一套头文件路径和 -D）
+env = dict(os.environ, GAME=GAME)
+subprocess.run(['make', '-s', '-C', H, 'game_profile', 'host_msl', 'MSL_SDK=iphoneos', f'PYTHON={sys.executable}'], check=True, env=env)
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', H, 'dmhost', 'MSL_SDK=iphoneos', f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True, env=env).stdout
+lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
+lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/', 'gen/opus/', 'gen/spirv_cross/')) for a in t))
+srcs, incs_abs, defs, mkfws = [], [], [], []
+for t in lines:
+    for i, a in enumerate(t):
+        if a == '-framework': mkfws.append(t[i + 1])
+        elif a.startswith('-I'):
+            d = os.path.normpath(os.path.join(H, a[2:]))
+            if d not in incs_abs: incs_abs.append(d)
+        elif a.startswith('-D'):
+            if a not in defs: defs.append(a)
+        elif a.endswith(('.c', '.m', '.S', '.cpp')): srcs.append(os.path.normpath(os.path.join(H, a)))
+IOS_SRC = os.path.join(dm, 'ios', 'Sources')
+srcs = [s for s in dict.fromkeys(srcs) if not os.path.splitext(s)[0].endswith('_mac') and os.path.dirname(s) != IOS_SRC]
+srcs += sorted(os.path.join(IOS_SRC, f) for f in os.listdir(IOS_SRC) if f.endswith(('.c', '.m')))
+for d in dict.fromkeys(os.path.dirname(s) for s in srcs):
+    if d not in incs_abs: incs_abs.append(d)
+incs = []
+for d in incs_abs:   # 游戏配置目录 → $GEN；其它生成的目录（gen/msl-iphoneos 等）拷进工具包 → $KIT/…；其余是 dm 里的相对路径
+    if d == GEN: incs.append('$GEN')
+    elif d.startswith(H + '/gen/'):
+        r = 'gen/' + os.path.relpath(d, H + '/gen'); shutil.copytree(d, os.path.join(kit, r), dirs_exist_ok=True); incs.append('$KIT/' + r)
+    else: incs.append(os.path.relpath(d, dm))
+ios = [os.path.relpath(s, dm) for s in srcs]
+b = {'version': 2, 'game_ref': GAME, 'target': 'arm64-apple-ios26.0', 'min_os': '26.0', 'sdk_version': SDKV,
+     'cflags': ['-Os', '-mcpu=apple-m1', '-w', '-fno-color-diagnostics', '-DNS_BLOCK_ASSERTIONS=1', '-DOBJC_OLD_DISPATCH_PROTOTYPES=0'],
+     'lang': {'c': ['-std=gnu11'], 'm': ['-std=gnu11', '-fobjc-arc'], 'cpp': ['-std=c++17', '-stdlib=libc++'], 'S': []},
+     'incs': incs, 'defs': defs, 'sources': {'host/main.c': {'flags': ['-Dmain=dm_main']}},
+     'game': [], 'kit_objs': [], 'libs': ['lib/libclang_rt.ios.a'], 'frameworks': [], 'ldlibs': ['-lSystem', '-lobjc', '-lc++'], 'dm_files': {}}
+print(f'源文件 {len(ios)}（Mac 专用的已去掉，含 libvpx / dav1d / opus / spirv-cross），头文件路径 {len(incs)}，SDK {SDKV}')
 
 # ---- 2. 第一遍：完整 SDK
 point(SDK)
@@ -84,28 +94,24 @@ for s, (o, ds) in p1.items():
     if game: b['game'].append(s)
     else:
         k = 'obj/' + os.path.basename(o); shutil.copy2(o, os.path.join(kit, k)); b['kit_objs'].append(k)
-for s in ios + vpx: dmused.add(s)
+for s in ios: dmused.add(s)
 b['dm_files'] = {r: sha(os.path.join(dm, r)) for r in sorted(dmused)}
 print(f'按游戏编 {len(b["game"])} 个，预编 {len(b["kit_objs"])} 个；用到 SDK 头文件 {len(deps_all)} 个，框架: {" ".join(sorted(fws))}')
-# Launcher.swift：与游戏无关，Xcode 的 swiftc 预编（手机上没有 Swift 编译器）
-r = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'swiftc', '-target', 'arm64-apple-ios26.0', '-O', '-wmo', '-parse-as-library', '-module-name', 'DmIOS',
-                    '-c', os.path.join(dm, 'ios', 'Sources', 'Launcher.swift'), '-o', os.path.join(kit, 'obj', 'Launcher.o')], capture_output=True, text=True)
-if r.returncode: sys.exit('swiftc 失败:\n' + r.stderr[-3000:])
-b['kit_objs'].append('obj/Launcher.o'); dmused.add('ios/Sources/Launcher.swift'); b['dm_files']['ios/Sources/Launcher.swift'] = sha(os.path.join(dm, 'ios/Sources/Launcher.swift'))
-# libvpx（Makefile：-O2 -I$(VPX) -I$(VPX)/config）
-vo = []
-for s in vpx:
-    o = f'{W}/vpx/{s.replace("/", "__")}.o'; os.makedirs(os.path.dirname(o), exist_ok=True)
-    rc, msg = run(['clang', '-target', b['target'], '-isysroot', LINK, '-resource-dir', os.path.join(kit, 'clang'), '-O2', '-mcpu=apple-a18', '-w',
-                   '-I' + os.path.join(dm, 'third_party/libvpx'), '-I' + os.path.join(dm, 'third_party/libvpx/config'), '-c', os.path.join(dm, s), '-o', o, '-MD', '-MF', o + '.d'])
-    if rc: sys.exit(f'编译 {s} 失败:\n{msg[-3000:]}')
-    deps_all.update(d[len(LINK) + 1:] for d in deps(o + '.d') if d.startswith(LINK + '/'))
-    vo.append(o)
-subprocess.run([AR, 'rcs', os.path.join(kit, 'lib', 'libvpx.a')] + vo, check=True)
+# Swift 界面（Launcher / GameMenu / …）：与游戏无关，Xcode 的 swiftc 预编（手机上没有 Swift 编译器），桥接头文件和 project.yml 一样
+swift = sorted(f for f in os.listdir(IOS_SRC) if f.endswith('.swift'))
+xi = []
+for d in incs: xi += ['-Xcc', '-I' + (GEN if d == '$GEN' else os.path.join(kit, d[5:]) if d.startswith('$KIT/') else os.path.join(dm, d))]
+r = subprocess.run(['xcrun', '-sdk', 'iphoneos', 'swiftc', '-target', 'arm64-apple-ios26.0', '-swift-version', '5', '-O', '-wmo', '-parse-as-library', '-module-name', 'DmIOS',
+                    '-import-objc-header', os.path.join(IOS_SRC, 'DmIOS-Bridging-Header.h')] + xi + [x for d in b['defs'] for x in ('-Xcc', d)] + ['-Xcc', '-fobjc-arc', '-c'] + [os.path.join(IOS_SRC, f) for f in swift]
+                   + ['-o', os.path.join(kit, 'obj', 'DmSwift.o')], capture_output=True, text=True)
+if r.returncode: sys.exit('swiftc 失败:\n' + r.stderr[-4000:])
+b['kit_objs'].append('obj/DmSwift.o')
+for f in swift + ['DmIOS-Bridging-Header.h']: b['dm_files']['ios/Sources/' + f] = sha(os.path.join(IOS_SRC, f))
+print('Swift:', ' '.join(swift))
 rt = glob.glob(os.path.join(os.path.dirname(sh('xcrun', '-f', 'clang')), '..', 'lib', 'clang', '*', 'lib', 'darwin', 'libclang_rt.ios.a'))
 assert rt, 'Xcode 里找不到 libclang_rt.ios.a'
 shutil.copy2(rt[0], os.path.join(kit, 'lib', 'libclang_rt.ios.a'))
-b['frameworks'] = sorted(f for f in fws | {'UIKit', 'Foundation'} if os.path.exists(f'{SDK}/System/Library/Frameworks/{f}.framework/{f}.tbd'))   # 只有头文件的框架（CoreAudioTypes 等）不链接
+b['frameworks'] = sorted(f for f in fws | set(mkfws) | {'UIKit', 'Foundation', 'Photos'} if os.path.exists(f'{SDK}/System/Library/Frameworks/{f}.framework/{f}.tbd'))   # 只有头文件的框架（CoreAudioTypes 等）不链接
 print('链接的框架:', ' '.join(b['frameworks']))
 # 伪造一个小模块测试嵌入（gen_embed.py 的 .incbin 分段 + -segprot 可写段）
 fake = f'{W}/fake'; os.makedirs(fake)

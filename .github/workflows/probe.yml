@@ -22,7 +22,7 @@ jobs:
       - name: 装 iPhone 编译要的工作负载
         run: |
           dotnet --version
-          dotnet workload install ios mobile-librarybuilder-net10 --skip-manifest-update 2>&1 | tail -5 || dotnet workload restore nxtools/nxtools.csproj 2>&1 | tail -5
+          dotnet workload install mobile-librarybuilder 2>&1 | tail -5
           dotnet workload list
       - name: iPhone 版
         run: |

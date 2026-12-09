@@ -1,0 +1,91 @@
+# The iPhone converter's native parts, besides the compiler (llvm-ios.yml) and Python (python-ios.yml):
+#   nxtools.dylib   nx_extract + the shader translator (NativeAOT), entries *_main and *_run (output to given fds, several threads at once)
+#   nxspirv.dylib   spirv-cross's command line as nx_spirv_cross_run (official source, tag checked against its commit)
+#   host check      the game host (upstream/nxnative) built for the Mac with Xcode: the host source changes (mtl_srclib) compile
+# Outputs go to the private repository's release build-native (the Actions artifact storage is full)
+name: native-ios
+on: workflow_dispatch
+env:
+  SPVC_TAG: vulkan-sdk-1.4.363.0
+  SPVC_COMMIT: f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7
+jobs:
+  nxtools:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - name: iPhone 版 nxtools
+        run: |
+          dotnet workload install mobile-librarybuilder > /dev/null
+          dotnet publish nxtools/nxtools.csproj -c Release -r ios-arm64 -p:NativeLib=Shared -p:PublishAotUsingRuntimePack=true -o out-ios > a.log 2>&1 || { grep -E "error" a.log | tail -30; exit 1; }
+          nm -gU out-ios/nxtools.dylib | grep -E "_(nx_extract|dmsh_xlate)_(main|run)$"
+          test $(nm -gU out-ios/nxtools.dylib | grep -cE "_(nx_extract|dmsh_xlate)_(main|run)$") = 4
+      - name: Mac 版测试入口（两个线程同时翻译时输出不串）
+        run: |
+          dotnet publish nxtools/nxtools.csproj -c Release -r osx-arm64 -p:NativeLib=Shared -o out-mac > m.log 2>&1 || { grep error m.log | tail; exit 1; }
+          clang -o runtest nxtools/runtest.c
+          ./runtest out-mac/nxtools.dylib
+      - name: 上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out-ios && zip -q ../nxtools-ios.zip nxtools.dylib && cd ..
+          gh release view build-native >/dev/null 2>&1 || gh release create build-native --title native --notes 'nxtools / nxspirv (iOS arm64)'
+          gh release upload build-native nxtools-ios.zip --clobber
+
+  nxspirv:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: spirv-cross 源码（核对标签对应的提交）
+        run: |
+          git clone -q --depth 1 --branch $SPVC_TAG https://github.com/KhronosGroup/SPIRV-Cross.git spvc
+          test "$(git -C spvc rev-parse HEAD)" = "$SPVC_COMMIT" && echo "commit OK $SPVC_COMMIT"
+      - name: iPhone 版 nxspirv.dylib
+        run: |
+          S=spvc; CXX="xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 -std=c++14 -O2 -fPIC -DSPIRV_CROSS_C_API_GLSL=1"
+          mkdir -p o
+          for f in $S/spirv_cross.cpp $S/spirv_parser.cpp $S/spirv_cross_parsed_ir.cpp $S/spirv_cfg.cpp $S/spirv_glsl.cpp $S/spirv_msl.cpp $S/spirv_hlsl.cpp \
+                   $S/spirv_reflect.cpp $S/spirv_cpp.cpp $S/spirv_cross_util.cpp; do $CXX -I$S -c $f -o o/$(basename $f .cpp).o & done; wait
+          $CXX -I$S -Dmain=spirv_cross_cli_main -include pyios/nxio/nxio.h -c $S/main.cpp -o o/main.o
+          $CXX -I$S -c pyios/nxio/spirv_cross_run.cpp -o o/run.o
+          xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 -dynamiclib -install_name @rpath/nxspirv.dylib o/*.o -o nxspirv.dylib
+          nm -gU nxspirv.dylib | grep nx_spirv_cross_run
+          file nxspirv.dylib
+      - name: Mac 版测试（--version 和一个错误参数的退出码、输出）
+        run: |
+          S=spvc; CXX="clang++ -std=c++14 -O1 -fPIC"
+          mkdir -p om
+          for f in $S/spirv_cross.cpp $S/spirv_parser.cpp $S/spirv_cross_parsed_ir.cpp $S/spirv_cfg.cpp $S/spirv_glsl.cpp $S/spirv_msl.cpp $S/spirv_hlsl.cpp \
+                   $S/spirv_reflect.cpp $S/spirv_cpp.cpp $S/spirv_cross_util.cpp; do $CXX -I$S -c $f -o om/$(basename $f .cpp).o & done; wait
+          $CXX -I$S -Dmain=spirv_cross_cli_main -include pyios/nxio/nxio.h -c $S/main.cpp -o om/main.o
+          $CXX -I$S -c pyios/nxio/spirv_cross_run.cpp -o om/run.o
+          clang++ -dynamiclib om/*.o -o nxspirv-mac.dylib
+          clang -o spvtest pyios/nxio/spvtest.c && ./spvtest ./nxspirv-mac.dylib
+      - name: 上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip -q nxspirv-ios.zip nxspirv.dylib
+          gh release view build-native >/dev/null 2>&1 || gh release create build-native --title native --notes 'nxtools / nxspirv (iOS arm64)'
+          gh release upload build-native nxspirv-ios.zip --clobber
+
+  host-check:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 用 Xcode 编 Mac 版宿主（含着色器源码加载的改动）
+        run: |
+          cd upstream/nxnative/dm/host
+          make -j5 GAME=0100346017304000 dmhost > ../../../../host.log 2>&1 || { grep -E "error" ../../../../host.log | head -30; exit 1; }
+          ls -la dmhost; grep -c warning ../../../../host.log || true
+      - name: 同样的源码按 iPhone 目标编 mtl_srclib.m 和 nvn_mtl.m（只编译不链接）
+        run: |
+          cd upstream/nxnative/dm
+          for f in gfx/nvn/mtl_srclib.m gfx/nvn/nvn_mtl.m gfx/vk/hle_vk.m gfx/gl/hle_gl.m; do
+            xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=26.0 -mcpu=apple-a18 -fobjc-arc -O1 -Igfx/nvn/include -Ithird_party/vulkan-headers/include -Ihost/gen/0100346017304000 -Ihost \
+              -c $f -o /tmp/$(basename $f).o || exit 1; echo "ok $f"; done

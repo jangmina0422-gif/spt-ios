@@ -1,0 +1,266 @@
+# nxios.proc: an iPhone app cannot start processes (no fork / posix_spawn in the sandbox). This replaces subprocess.Popen with "processes" that run inside this one:
+#   · a Python script (python3 x.py ..., -c, -m) runs in a thread, with its own sys.argv, os.environ and stdout / stderr (proxies that look up the running process);
+#   · any other command goes to a handler registered with tool() (the native tools are C entry points of the app's dylibs, see tools.py);
+#   · threads inherit the process of the thread that created them, so a script's worker threads write to its pipes and read its environment.
+# What a real process has and this does not: its own sys.modules (a module imported by two scripts is one object), its own working directory (os.chdir is global: scripts here use
+# absolute paths), os._exit (would end the app), and kill (a thread cannot be stopped: terminate / kill only mark the process).
+import builtins, collections.abc, errno, io, itertools, os, re, runpy, shlex, subprocess, sys, threading, time, traceback
+
+_tls = threading.local()
+_ids = itertools.count(20000)
+REAL_POPEN = subprocess.Popen
+PY_NAME = re.compile(r'python(3(\.\d+)?t?)?(\.exe)?$')
+
+
+class Proc:
+    def __init__(self, argv, env, cwd, out, err):
+        self.pid, self.argv, self.env, self.cwd, self.out, self.err = next(_ids), list(argv), dict(env), cwd, out, err
+        self.killed = False
+
+
+ROOT = Proc([sys.executable], dict(os.environ), os.getcwd(), None, None)   # out / err None: the real streams
+
+
+def current(): return getattr(_tls, 'proc', ROOT)
+
+
+# ---- threads inherit their creator's process ----
+_t_init, _t_inner = threading.Thread.__init__, threading.Thread._bootstrap_inner
+def _init(self, *a, **k): _t_init(self, *a, **k); self._nx_proc = current()
+def _inner(self): _tls.proc = getattr(self, '_nx_proc', ROOT); _t_inner(self)
+
+
+# ---- sys.stdout / sys.stderr, sys.argv, os.environ: per process ----
+class _Stream(io.TextIOBase):
+    def __init__(self, which, real): self._which, self._real = which, real
+    def _t(self):
+        p = current(); s = p.out if self._which == 'out' else p.err
+        return self._real if s is None else s
+    def write(self, s): return self._t().write(s)
+    def writelines(self, ls): return self._t().writelines(ls)
+    def flush(self):
+        try: self._t().flush()
+        except (ValueError, OSError): pass
+    def fileno(self): return self._t().fileno()
+    def isatty(self):
+        try: return self._t().isatty()
+        except (ValueError, OSError): return False
+    def writable(self): return True
+    @property
+    def encoding(self): return getattr(self._t(), 'encoding', 'utf-8')
+    @property
+    def errors(self): return getattr(self._t(), 'errors', 'strict')
+    @property
+    def buffer(self): return self._t().buffer
+    def __getattr__(self, n): return getattr(self._t(), n)
+
+
+class _Argv(collections.abc.MutableSequence):   # not a list subclass: C code reads a list subclass's own storage, which would be the wrong process's
+    def _l(self): return current().argv
+    def __getitem__(self, i): return self._l()[i]
+    def __setitem__(self, i, v): self._l()[i] = v
+    def __delitem__(self, i): del self._l()[i]
+    def __len__(self): return len(self._l())
+    def insert(self, i, v): self._l().insert(i, v)
+    def __iter__(self): return iter(list(self._l()))
+    def __repr__(self): return repr(self._l())
+    def __eq__(self, o): return list(self._l()) == list(o)
+    def __add__(self, o): return list(self._l()) + list(o)
+    def copy(self): return list(self._l())
+
+
+class _Environ(collections.abc.MutableMapping):
+    def _d(self): return current().env
+    def __getitem__(self, k): return self._d()[k]
+    def __setitem__(self, k, v):
+        if not isinstance(k, str) or not isinstance(v, str): raise TypeError(f'str expected, not {type(k).__name__} / {type(v).__name__}')
+        self._d()[k] = v
+    def __delitem__(self, k): del self._d()[k]
+    def __iter__(self): return iter(list(self._d()))
+    def __len__(self): return len(self._d())
+    def __repr__(self): return f'environ({self._d()!r})'
+    def copy(self): return dict(self._d())
+    def __or__(self, o): return dict(self._d()) | dict(o)
+
+
+# ---- tools: argv[0] → handler(proc) → exit code ----
+TOOLS = {}            # name (basename without .exe) → handler
+TOOL_PATHS = {}       # full path → handler (a tool known by where it lives, e.g. the translator under dmsh_xlate_bin)
+BIN_DIR = None        # a folder of placeholder files, one per tool: shutil.which finds them, and code that hashes a tool's file has one to read
+
+
+def tool(*names, paths=()):
+    def reg(f):
+        for n in names: TOOLS[n] = f
+        for p in paths: TOOL_PATHS[os.path.normpath(p)] = f
+        return f
+    return reg
+
+
+def handler_for(argv0):
+    a = str(argv0)
+    if a == sys.executable or PY_NAME.match(os.path.basename(a)): return run_python
+    h = TOOL_PATHS.get(os.path.normpath(a))
+    if h: return h
+    n = os.path.basename(a)
+    if n.endswith('.exe'): n = n[:-4]
+    return TOOLS.get(n)
+
+
+def run_python(proc):
+    """python3 [options] script.py args | -c code args | -m module args, in this thread"""
+    a, i = proc.argv[1:], 0
+    while i < len(a) and a[i].startswith('-') and a[i] not in ('-', '-c', '-m'):
+        i += 2 if a[i] in ('-X', '-W') else 1
+    if i >= len(a): print('nxios: an interactive interpreter is not available', file=sys.stderr); return 2
+    if a[i] == '-c':
+        proc.argv = ['-c'] + a[i + 2:]
+        exec(compile(a[i + 1], '<string>', 'exec'), {'__name__': '__main__', '__builtins__': builtins})
+    elif a[i] == '-m':
+        proc.argv = [a[i + 1]] + a[i + 2:]
+        runpy.run_module(a[i + 1], run_name='__main__', alter_sys=False)
+    else:
+        script = os.path.abspath(os.path.join(proc.cwd, a[i]))
+        proc.argv = [script] + a[i + 1:]
+        d = os.path.dirname(script)
+        if d not in sys.path: sys.path.insert(0, d)   # never taken out again: another script may be running from it
+        with open(script, 'rb') as f: code = compile(f.read(), script, 'exec')
+        exec(code, {'__name__': '__main__', '__file__': script, '__cached__': None, '__package__': None, '__spec__': None, '__builtins__': builtins})
+    return 0
+
+
+def _exit_code(e):
+    c = e.code
+    if c is None: return 0
+    if isinstance(c, int): return c
+    print(c, file=sys.stderr); return 1
+
+
+def _text_writer(fd, close=True):
+    return os.fdopen(fd, 'w', encoding='utf-8', errors='replace', buffering=1, closefd=close)
+
+
+class Popen:
+    """subprocess.Popen for the emulated processes (subprocess.run / check_output / call use it too)"""
+    def __init__(self, args, bufsize=-1, executable=None, stdin=None, stdout=None, stderr=None, preexec_fn=None, close_fds=True, shell=False, cwd=None, env=None,
+                 universal_newlines=None, startupinfo=None, creationflags=0, restore_signals=True, start_new_session=False, pass_fds=(), *, encoding=None, errors=None,
+                 text=None, **kw):
+        if isinstance(args, (str, bytes, os.PathLike)): args = shlex.split(os.fsdecode(args)) if shell or isinstance(args, str) else [args]
+        self.args = args
+        argv = [os.fsdecode(x) for x in args]
+        if executable: argv[0] = os.fsdecode(executable)
+        h = handler_for(argv[0])
+        if h is None: raise FileNotFoundError(errno.ENOENT, f'No such file or directory (nxios: no handler for {argv[0]})', argv[0])
+        self.text_mode = bool(text or universal_newlines or encoding or errors)
+        self._enc, self._err = encoding or 'utf-8', errors or 'strict'
+        parent = current()
+        self.stdin = self.stdout = self.stderr = None
+        self._mine = []
+        out = self._sink(stdout, parent.out, 'stdout')
+        err = out if stderr == subprocess.STDOUT else self._sink(stderr, parent.err, 'stderr')
+        if stdin == subprocess.PIPE:   # nothing here reads its stdin: what is written goes nowhere
+            self.stdin = open(os.devnull, 'w' if self.text_mode else 'wb')
+        self.proc = Proc(argv, env if env is not None else parent.env, os.fspath(cwd) if cwd else parent.cwd, out, err)
+        self.pid, self.returncode = self.proc.pid, None
+        self._t = threading.Thread(target=self._main, args=(h,), name=f'nxproc-{self.pid}-{os.path.basename(argv[0])}', daemon=True)
+        self._t._nx_proc = self.proc
+        self._t.start()
+
+    def _sink(self, spec, inherit, attr):
+        if spec is None: return inherit
+        if spec == subprocess.PIPE:
+            r, w = os.pipe()
+            setattr(self, attr, os.fdopen(r, 'r' if self.text_mode else 'rb', **({'encoding': self._enc, 'errors': self._err} if self.text_mode else {})))
+            s = _text_writer(w); self._mine.append(s); return s
+        if spec == subprocess.DEVNULL:
+            s = open(os.devnull, 'w'); self._mine.append(s); return s
+        fd = spec if isinstance(spec, int) else spec.fileno()
+        try: spec.flush()
+        except AttributeError: pass
+        s = _text_writer(os.dup(fd)); self._mine.append(s); return s
+
+    def _main(self, h):
+        _tls.proc = self.proc
+        try: rc = h(self.proc)
+        except SystemExit as e: rc = _exit_code(e)
+        except BaseException:
+            try: traceback.print_exc(file=self.proc.err if self.proc.err is not None else sys.__stderr__)
+            except Exception: pass
+            rc = 1
+        for s in self._mine:
+            try: s.flush(); s.close()
+            except Exception: pass
+        self.returncode = 0 if rc is None else int(rc)
+
+    def poll(self): return None if self._t.is_alive() else self.returncode
+
+    def wait(self, timeout=None):
+        self._t.join(timeout)
+        if self._t.is_alive(): raise subprocess.TimeoutExpired(self.args, timeout)
+        return self.returncode
+
+    def communicate(self, input=None, timeout=None):
+        res = {}
+        def rd(name, f): res[name] = f.read()
+        ts = [threading.Thread(target=rd, args=(n, f)) for n, f in (('out', self.stdout), ('err', self.stderr)) if f is not None]
+        for t in ts: t.start()
+        t0 = time.monotonic()
+        for t in ts: t.join(None if timeout is None else max(0, timeout - (time.monotonic() - t0)))
+        self.wait(None if timeout is None else max(0, timeout - (time.monotonic() - t0)))
+        for f in (self.stdout, self.stderr):
+            if f is not None: f.close()
+        return res.get('out'), res.get('err')
+
+    def send_signal(self, sig): self.proc.killed = True
+    def terminate(self): self.proc.killed = True
+    def kill(self): self.proc.killed = True
+    def __enter__(self): return self
+    def __exit__(self, *a):
+        for f in (self.stdout, self.stderr, self.stdin):
+            if f is not None:
+                try: f.close()
+                except Exception: pass
+        self.wait()
+    def __del__(self): pass
+
+
+def _which(cmd, mode=os.F_OK | os.X_OK, path=None):
+    n = os.path.basename(str(cmd))
+    if BIN_DIR and (n in TOOLS or PY_NAME.match(n)):
+        p = os.path.join(BIN_DIR, n)
+        if os.path.exists(p): return p
+    return _real_which(cmd, mode, path)
+
+
+_real_which = None
+installed = False
+
+
+def install(bin_dir=None):
+    """Put the emulation in place (once): subprocess, sys.stdout / stderr / argv, os.environ, shutil.which, thread inheritance, process pools → thread pools"""
+    global installed, BIN_DIR, _real_which
+    if installed: return
+    installed = True
+    BIN_DIR = bin_dir
+    if bin_dir:
+        os.makedirs(bin_dir, exist_ok=True)
+    import shutil
+    _real_which = shutil.which; shutil.which = _which
+    threading.Thread.__init__, threading.Thread._bootstrap_inner = _init, _inner
+    ROOT.env = dict(os.environ); ROOT.argv = list(sys.argv)
+    sys.stdout, sys.stderr = _Stream('out', sys.stdout), _Stream('err', sys.stderr)
+    sys.argv = _Argv()
+    os.environ = _Environ()
+    subprocess.Popen = Popen
+    from . import pools; pools.install()
+
+
+def placeholders():
+    """One small file per registered tool in BIN_DIR (call after the tools are registered)"""
+    if not BIN_DIR: return
+    for n in list(TOOLS) + ['python3']:
+        p = os.path.join(BIN_DIR, n)
+        if not os.path.exists(p):
+            with open(p, 'w') as f: f.write(f'#!/bin/sh\n# nxios: {n} runs inside the app (nxios.tools)\n')
+            try: os.chmod(p, 0o755)
+            except OSError: pass

@@ -59,7 +59,7 @@ jobs:
         run: |
           PFX=$PWD/py-ios
           FW=$(dirname $(find $PFX -name Python.framework -maxdepth 3 | head -1)); echo "framework: $FW"
-          INC=$(find $PFX -name Python.h -path "*python3.14*" | head -1 | xargs dirname); echo "include: $INC"
+          INC=$(dirname $(find $PFX -name Python.h | head -1)); echo "include: $INC"
           SUF=$(ls $(find $PFX -type d -name lib-dynload | head -1) | grep -m1 -o '\.cpython-.*\.so$'); echo "suffix: $SUF"
           SP=$PWD/site-packages; mkdir -p $SP
           CC="xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=$MINOS -I$INC"

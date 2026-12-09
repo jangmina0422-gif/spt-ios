@@ -4,6 +4,7 @@ import os, re, shutil, subprocess, sys, types
 from concurrent.futures import ThreadPoolExecutor
 
 kind, src, out, suffix = sys.argv[1:5]
+src, out = os.path.abspath(src), os.path.abspath(out)
 rest = sys.argv[5:]; i = rest.index('--'); j = rest.index('--', i + 1)
 CC, LD = rest[i + 1:j], rest[j + 1:]
 os.makedirs(out, exist_ok=True)
@@ -17,7 +18,7 @@ if kind == 'crypto':
     sys.modules['setuptools'] = st
     for m in ('setuptools.command', 'setuptools.command.build_ext', 'setuptools.command.build_py', 'setuptools.command.sdist', 'distutils', 'distutils.ccompiler',
               'distutils.errors', 'compiler_opt'):
-        mod = types.ModuleType(m); mod.__getattr__ = lambda n: type(n, (object,), {}); sys.modules[m] = mod
+        mod = types.ModuleType(m); mod.__getattr__ = lambda n: type(n, (object,), {'__init__': lambda s, *a, **k: None, '__call__': lambda s, *a, **k: None}); sys.modules[m] = mod
     os.chdir(src)
     try: exec(compile(open('setup.py', encoding='utf-8').read(), 'setup.py', 'exec'), {'__name__': 'x', '__file__': os.path.join(src, 'setup.py')})
     except BaseException as e: print('setup.py stopped:', type(e).__name__, e)

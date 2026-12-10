@@ -6,7 +6,7 @@
 #   - 登录：在「网盘」文件夹里把 登录码.txt 改名成 App 云盘页「网页登录码」显示的码（例如 ABCD-2345.txt），
 #     或者放一个 网盘账号.txt（两行：账号=…  密码=…）。登录状态由 iOS 保存（和浏览器的 cookie 一样），过期了再给一次
 # 网络：iPhone 上的 Python 没有 ssl 模块，HTTPS 走系统的 NSURLConnection（ctypes 调 Objective-C）；别的平台（测试）走 urllib
-import json, os, re, sys, time
+import json, os, re, shutil, sys, time
 
 BASE = os.environ.get('NXIOS_PAN_BASE', 'https://api-r905qr.mina.center')
 HOME = '网盘'                    # 转换器文件夹里的入口文件夹
@@ -255,7 +255,11 @@ def ensure_home(docs):
             with open(os.path.join(home, '网盘账号.txt'), 'w', encoding='utf-8') as f: f.write(text)
     if not _read_mark(m):
         with open(m, 'w', encoding='utf-8') as f: json.dump({'minatool_pan': 'home', 'note': '这不是游戏：对「网盘」点转换 = 刷新网盘里的游戏列表'}, f, ensure_ascii=False)
-    if not any(CODE_RE.match(n) for n in os.listdir(home)) and not os.path.exists(os.path.join(home, '登录码.txt')):
+    has_acc = os.path.exists(os.path.join(home, '网盘账号.txt')) or os.path.exists(os.path.join(docs, '网盘账号.txt'))
+    if has_acc:   # 用账号密码登录时不需要登录码文件
+        try: os.remove(os.path.join(home, '登录码.txt'))
+        except OSError: pass
+    elif not any(CODE_RE.match(n) for n in os.listdir(home)) and not os.path.exists(os.path.join(home, '登录码.txt')):
         with open(os.path.join(home, '登录码.txt'), 'w', encoding='utf-8') as f: f.write('把这个文件改名成 MinaTool App 云盘页「网页登录码」显示的码，例如 ABCD-2345.txt\n')
     with open(os.path.join(home, '网盘说明.txt'), 'w', encoding='utf-8') as f:
         f.write(f'''MinaTool 云盘 → 转换器
@@ -268,22 +272,55 @@ def ensure_home(docs):
     return home
 
 
+VARIANT = re.compile(r'(v\d|ver|upd|update|更新|补丁|dlc|aoc|追加|本体|整合|合集|base|xci|nsp|nsz|xcz|版本)', re.I)
+UPDLIKE = re.compile(r'(upd|update|更新|补丁|dlc|aoc|追加)', re.I)
+
+
+def group(games):
+    """网盘里放游戏文件的文件夹 → 转换器里的游戏 [(网盘路径, 显示名, 文件…)]。
+    一个游戏常按版本分成几个子文件夹（例如 Nintendo Switch运动/xci本体、upd-v1.5.0、xci整合v1.5.0）：
+    子文件夹的名字都像版本 / 更新 / 本体时，用上一层的游戏名；更新、DLC 的子文件夹不单独列出，而是并进本体一起下载（整合版本来就带着更新）"""
+    last = lambda p: p.rsplit('/', 1)[-1]
+    up = lambda p: p.rsplit('/', 1)[0] if '/' in p else ''
+    files = dict(games); direct = set(files)
+    kids = {}
+    for pth in files: kids.setdefault(up(pth), []).append(pth)
+    out = []
+    for parent, cs in kids.items():
+        one_game = parent and parent not in direct and all(VARIANT.search(last(c)) for c in cs)
+        if not one_game:
+            for c in cs: out.append((c, last(c) if c != '网盘根目录' else c, files[c]))
+            continue
+        name = last(parent)
+        bases = [c for c in cs if not UPDLIKE.search(last(c))]
+        extra = [f for c in cs if c not in bases for f in files[c]]
+        if not bases: out.append((parent, name, extra))
+        elif len(bases) == 1: out.append((parent, name, files[bases[0]] + extra))
+        else:
+            for b in bases: out.append((b, f'{name} · {last(b)}', files[b] + ([] if '整合' in last(b) else extra)))
+    return out
+
+
 def refresh(docs):
     """对「网盘」点转换：登录、找游戏、在转换器文件夹里建占位"""
     home = ensure_home(docs)
     me = login(home)
     say(f'网盘已登录：{me.get("username") or me.get("name") or ""}'.rstrip('：'))
-    games = find_games()
+    games = group(find_games())
     if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz）'); return 0
-    used, made = set(), 0
+    keys = {k for k, _, _ in games}
     local = {}   # 网盘路径 → 已有的本地文件夹（转换完文件夹可能被改成了游戏名）
     for n in os.listdir(docs):
-        mk = _read_mark(os.path.join(docs, n, MARK))
-        if mk and mk.get('minatool_pan') == 'game' and mk.get('path'): local[mk['path']] = n
-    for path, files in games:
-        if path in local and local[path] != _safe(path.rsplit('/', 1)[-1]):
-            used.add(local[path].lower()); say(f'  {local[path]}：已经在转换器里（网盘：{path}）'); continue
-        name = base = _safe(path.rsplit('/', 1)[-1] if path != '网盘根目录' else path)
+        d = os.path.join(docs, n); mk = _read_mark(os.path.join(d, MARK))
+        if not (mk and mk.get('minatool_pan') == 'game' and mk.get('path')): continue
+        if mk['path'] not in keys and os.listdir(d) == [MARK]:   # 以前列出来、还没下载过、现在不再这样分的：删掉
+            shutil.rmtree(d, ignore_errors=True); continue
+        local[mk['path']] = n
+    used = set()
+    for key, name0, files in games:
+        if key in local and local[key] != _safe(name0):
+            used.add(local[key].lower()); say(f'  {local[key]}：已经在转换器里（网盘：{key}）'); continue
+        name = base = _safe(name0)
         k = 2
         while name.lower() in used: name = f'{base} ({k})'; k += 1
         used.add(name.lower())
@@ -291,14 +328,12 @@ def refresh(docs):
         total = sum(int(f.get('size') or 0) for f in files)
         if os.path.isdir(d):
             have = [n for n in os.listdir(d) if n.lower().endswith(GAME_EXTS) and n != MARK]
-            mk = _read_mark(os.path.join(d, MARK))
-            if have and not mk:
+            if have and not _read_mark(os.path.join(d, MARK)):
                 say(f'  {name}：转换器里已经有这个文件夹和游戏文件，不动它'); continue
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, MARK), 'w', encoding='utf-8') as f:
-            json.dump({'minatool_pan': 'game', 'path': path, 'files': [{'id': x['id'], 'name': x['name'], 'size': int(x.get('size') or 0)} for x in files]}, f, ensure_ascii=False, indent=1)
-        made += 1
-        say(f'  {name}：{len(files)} 个文件，{total / 2**30:.2f} GB（网盘：{path}）')
+            json.dump({'minatool_pan': 'game', 'path': key, 'files': [{'id': x['id'], 'name': x['name'], 'size': int(x.get('size') or 0)} for x in files]}, f, ensure_ascii=False, indent=1)
+        say(f'  {name}：{len(files)} 个文件，{total / 2**30:.2f} GB（网盘：{key}）')
     say(f'找到 {len(games)} 个游戏。回到转换器下拉刷新，对想要的游戏点「转换」：先下载，再打包')
     return 0
 

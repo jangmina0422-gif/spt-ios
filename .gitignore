@@ -9,3 +9,4 @@ __pycache__/
 *.nsz
 *.xcz
 signing-key*
+pyios/nxios/STAMP

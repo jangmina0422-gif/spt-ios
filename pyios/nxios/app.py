@@ -24,8 +24,23 @@ def _entry(lib, sym):
     return f
 
 
+def _stamp():   # which converter build this is: the commit of pyios (written by the build or tools/patch_ipa.py), so a log shows whether the new app was installed
+    try:
+        with open(os.path.join(os.path.dirname(__file__), 'STAMP'), encoding='utf-8') as f: return f.read().strip()
+    except OSError: return 'unknown'
+
+
+def _check_modules():   # the modules the engine's check imports, with the real reason when one fails (its own message says only "missing")
+    import importlib
+    for m in ('lz4.block', 'capstone', 'fontTools', 'zbic', 'compression.zstd'):
+        try: importlib.import_module(m)
+        except Exception as e: print(f'nxios: import {m} failed: {type(e).__name__}: {e}', flush=True)
+
+
 def _run(job):
     bundle, rt = job['bundle'], job['rt']
+    print(f'nxios: converter {_stamp()}', flush=True)
+    _check_modules()
     os.makedirs(rt, exist_ok=True)
     _prepare_rt(bundle, rt)
     fw = os.path.join(bundle, 'Frameworks')

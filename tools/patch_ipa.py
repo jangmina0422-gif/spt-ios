@@ -16,6 +16,10 @@ with zipfile.ZipFile(src) as zi:
         p = os.path.join(PY, top)
         files = [p] if os.path.isfile(p) else [os.path.join(d, f) for d, ds, fs in os.walk(p) if '__pycache__' not in d for f in fs if not f.endswith('.pyc')]
         for f in files: new[pre + os.path.relpath(f, PY).replace(os.sep, '/')] = f
+    import subprocess, time
+    stamp = os.path.join(PY, 'nxios', 'STAMP')
+    with open(stamp, 'w') as f: f.write(subprocess.run(['git', '-C', ROOT, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip() + time.strftime(' (python patch %Y-%m-%d %H:%M UTC)', time.gmtime()) + '\n')
+    new[pre + 'nxios/STAMP'] = stamp
     changed = added = removed = 0
     with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zo:
         for info in zi.infolist():

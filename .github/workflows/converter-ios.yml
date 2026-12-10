@@ -42,7 +42,7 @@ jobs:
           mkdir -p $APP/python/lib && cp -R dl/py-ios/lib/python3.14 $APP/python/lib/
           (cd $APP/python/lib/python3.14 && rm -rf test idlelib tkinter turtledemo turtle.py ensurepip pydoc_data config-3.14-* site-packages)
           cp -R dl/site-packages $APP/python/site-packages
-          mkdir -p $APP/pyios && cp -R pyios/nxios $APP/pyios/
+          mkdir -p $APP/pyios && cp -R pyios/nxios pyios/nsz pyios/zstandard.py pyios/enlighten.py $APP/pyios/   # nsz (NSZ / XCZ) with its iOS stand-ins for zstandard and enlighten
           mkdir -p $APP/rt/s2 && cp -R upstream/nxnative $APP/rt/s2/ && echo "$GITHUB_SHA" > $APP/rt/VERSION
           cp -R dl/kit $APP/hostkit
           find $APP -name __pycache__ -prune -exec rm -rf {} +

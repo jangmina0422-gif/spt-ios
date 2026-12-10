@@ -235,6 +235,7 @@ def _q(d):
 def find_games(limit=3000):
     """网盘里放着游戏文件的文件夹 → [(文件夹路径, [文件…])]；网盘最上层直接放的游戏文件算一个「网盘根目录」"""
     out, todo, seen, listing, other = [], [('', '')], 0, [], 0
+    OTHER.clear()
     while todo:
         fid, path = todo.pop(0)
         seen += 1
@@ -242,6 +243,8 @@ def find_games(limit=3000):
         folders, files, _ = browse(fid)
         games = [f for f in files if f.get('name', '').lower().endswith(GAME_EXTS)]
         if games: out.append((path or '网盘根目录', games))
+        rest = [f for f in files if f not in games]
+        if rest: OTHER.append((path or '网盘根目录', rest))
         listing.append(f'[{path or "网盘根目录"}]  {len(folders)} 个文件夹，{len(files)} 个文件')
         for f in files:
             ok = f in games; other += not ok
@@ -249,10 +252,21 @@ def find_games(limit=3000):
         todo += [(f['id'], (path + '/' if path else '') + f['name']) for f in folders if f.get('id')]
     global LISTING; LISTING = listing
     say(f'网盘里看了 {seen} 个文件夹：{sum(len(g) for _, g in out)} 个游戏文件，{other} 个别的文件（清单见「{HOME}」文件夹里的 网盘文件清单.txt）')
+    if other:   # 别的文件是什么（Switch 2 游戏可能是别的格式：散文件夹、分卷、压缩包…）
+        import collections
+        ext, where = collections.Counter(), collections.Counter()
+        for p, fs in OTHER:
+            for f in fs:
+                n = f.get('name', ''); e = os.path.splitext(n)[1].lower() or '(没有扩展名)'
+                ext[e] += 1
+            where[p] += len(fs)
+        say('  别的文件的类型：' + '，'.join(f'{e} {k} 个' for e, k in ext.most_common(10)))
+        say('  别的文件最多的文件夹：' + '；'.join(f'{p}（{k} 个）' for p, k in where.most_common(5)))
     return out
 
 
 LISTING = []
+OTHER = []   # [(网盘路径, [不是游戏的文件…])]
 
 
 def _safe(n):
@@ -326,6 +340,19 @@ def group(games):
         else:
             for b in bases: out.append((b, f'{name} · {last(b)}', files[b] + ([] if '整合' in last(b) else extra)))
     return out
+
+
+def restore_asides(docs):
+    """上次转换没收尾（转换器被关掉、旧版出错）：挪开的占位放回去、空壳删掉，不然这个游戏会从列表里消失"""
+    for name in os.listdir(docs):
+        d = os.path.join(docs, name); a = os.path.join(d, '.' + MARK + '.aside')
+        if not os.path.isfile(a): continue
+        _drop_shells(d)
+        m = os.path.join(d, MARK)
+        try:
+            if os.path.exists(m): os.remove(a)
+            else: os.replace(a, m); say(f'  {name}：上次转换没收尾，已恢复')
+        except OSError: pass
 
 
 def mark_local(docs):
@@ -680,6 +707,8 @@ def before_build(nsp_dir, bundle=None):
     docs = os.path.dirname(os.path.normpath(nsp_dir))
     try: ensure_home(docs)
     except OSError as e: say(f'nxios: 没能建「{HOME}」入口: {e}')
+    try: restore_asides(docs)
+    except OSError as e: say(f'nxios: 没能恢复上次没收尾的游戏: {e}')
     try: mark_local(docs)
     except OSError as e: say(f'nxios: 没能列出本机的 .nup 游戏: {e}')
     _drop_shells(nsp_dir)   # 上次没清掉的空壳

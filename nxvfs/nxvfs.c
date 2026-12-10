@@ -92,6 +92,7 @@ static void mark(int fd, int flags) {
     if (r_fcntl(fd, F_GETPATH, buf) == -1) return;
     size_t n = strlen(buf);
     if (n <= g_dirlen + 1 || strncmp(buf, g_dir, g_dirlen) || buf[g_dirlen] != '/') return;
+    if (strchr(buf + g_dirlen + 1, '/')) return;   // 空壳只放在这一层；子文件夹里（<id>_build/ 里解压出来的 NSP 等）是真文件
     struct stat st; if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return;
     vf_t *v = malloc(sizeof *v); if (!v) return;
     v->rel = strdup(buf + g_dirlen + 1); v->dev = st.st_dev; v->ino = st.st_ino; v->size = st.st_size;

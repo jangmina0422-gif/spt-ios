@@ -1,0 +1,365 @@
+# MinaTool 云盘：在网盘里认出游戏，下载到 iPad 再转换。界面不用改（转换器 App 只列出放着 .nsp 的文件夹）：
+#   - 转换器的文件夹里有一个「网盘」文件夹，里面的 网盘.nsp 是个小文本文件（不是游戏），转换器就把「网盘」列成一个游戏；
+#     对它点「转换」= 登录 / 刷新网盘里的游戏列表：网盘里每个放着游戏文件（nsp / nsz / xci / xcz）的文件夹，
+#     在转换器的文件夹里建一个同名文件夹，里面放一个 网盘.nsp（记着要下载哪些文件）
+#   - 对这样的游戏文件夹点「转换」：先把网盘里的文件下载进来（断点续传），再照常转换
+#   - 登录：在「网盘」文件夹里把 登录码.txt 改名成 App 云盘页「网页登录码」显示的码（例如 ABCD-2345.txt），
+#     或者放一个 网盘账号.txt（两行：账号=…  密码=…）。登录状态由 iOS 保存（和浏览器的 cookie 一样），过期了再给一次
+# 网络：iPhone 上的 Python 没有 ssl 模块，HTTPS 走系统的 NSURLConnection（ctypes 调 Objective-C）；别的平台（测试）走 urllib
+import json, os, re, sys, time
+
+BASE = os.environ.get('NXIOS_PAN_BASE', 'https://api-r905qr.mina.center')
+HOME = '网盘'                    # 转换器文件夹里的入口文件夹
+MARK = '网盘.nsp'                # 占位文件（入口和每个网盘游戏都用这个名字）
+GAME_EXTS = ('.nsp', '.nsz', '.xci', '.xcz')
+CHUNK = 32 << 20                 # 每次请求下载 32 MB（NSURLConnection 一次把内容放进内存）
+CODE_RE = re.compile(r'^([A-Za-z0-9]{4}-[A-Za-z0-9]{4})(\.txt)?$')
+
+
+def say(msg): print(msg, flush=True)
+
+
+class PanError(Exception): pass
+
+
+# ---------------------------------------------------------------- HTTP
+class _ObjC:
+    """NSURLConnection.sendSynchronousRequest（同步，不用 block）。cookie 自动存在 App 的 NSHTTPCookieStorage 里，重定向（到腾讯云 COS）自动跟随。"""
+    def __init__(self):
+        import ctypes as C
+        self.C = C
+        self.objc = C.CDLL('/usr/lib/libobjc.A.dylib')
+        C.CDLL('/System/Library/Frameworks/Foundation.framework/Foundation')
+        self.objc.objc_getClass.restype = C.c_void_p; self.objc.objc_getClass.argtypes = [C.c_char_p]
+        self.objc.sel_registerName.restype = C.c_void_p; self.objc.sel_registerName.argtypes = [C.c_char_p]
+        self.objc.objc_autoreleasePoolPush.restype = C.c_void_p
+        self.objc.objc_autoreleasePoolPop.argtypes = [C.c_void_p]
+        self._send = C.cast(self.objc.objc_msgSend, C.c_void_p).value
+
+    def cls(self, n): return self.objc.objc_getClass(n.encode())
+
+    def msg(self, obj, sel, *args, restype=None, argtypes=()):
+        C = self.C
+        if restype is None: restype = C.c_void_p
+        f = C.CFUNCTYPE(restype, C.c_void_p, C.c_void_p, *argtypes)(self._send)
+        return f(obj, self.objc.sel_registerName(sel.encode()), *args)
+
+    def nsstr(self, s): return self.msg(self.cls('NSString'), 'stringWithUTF8String:', s.encode(), argtypes=(self.C.c_char_p,))
+
+    def pystr(self, o):
+        if not o: return ''
+        p = self.msg(o, 'UTF8String', restype=self.C.c_char_p)
+        return p.decode('utf-8', 'replace') if p else ''
+
+    def request(self, method, url, headers=None, body=None, timeout=120.0):
+        C = self.C
+        pool = self.objc.objc_autoreleasePoolPush()
+        try:
+            u = self.msg(self.cls('NSURL'), 'URLWithString:', self.nsstr(url), argtypes=(C.c_void_p,))
+            if not u: raise PanError(f'网址不对: {url}')
+            r = self.msg(self.cls('NSMutableURLRequest'), 'requestWithURL:cachePolicy:timeoutInterval:', u, 1, timeout,
+                         argtypes=(C.c_void_p, C.c_ulong, C.c_double))
+            self.msg(r, 'setHTTPMethod:', self.nsstr(method), restype=C.c_void_p, argtypes=(C.c_void_p,))
+            for k, v in (headers or {}).items():
+                self.msg(r, 'setValue:forHTTPHeaderField:', self.nsstr(v), self.nsstr(k), argtypes=(C.c_void_p, C.c_void_p))
+            if body is not None:
+                d = self.msg(self.cls('NSData'), 'dataWithBytes:length:', body, len(body), argtypes=(C.c_char_p, C.c_ulong))
+                self.msg(r, 'setHTTPBody:', d, argtypes=(C.c_void_p,))
+            if self.cls('NSURLConnection'):
+                resp, err = C.c_void_p(), C.c_void_p()
+                data = self.msg(self.cls('NSURLConnection'), 'sendSynchronousRequest:returningResponse:error:', r, C.byref(resp), C.byref(err),
+                                argtypes=(C.c_void_p, C.c_void_p, C.c_void_p))
+                resp, err = resp.value, err.value
+                out = self._bytes(data)
+            else: resp, err, out = self._session(r, timeout)
+            if not resp:
+                why = self.pystr(self.msg(err, 'localizedDescription')) if err else '没有回应'
+                raise PanError(f'连不上网盘: {why}')
+            return self.msg(resp, 'statusCode', restype=C.c_long), out
+        finally:
+            self.objc.objc_autoreleasePoolPop(pool)
+
+
+    def _bytes(self, data):
+        C = self.C
+        if not data: return b''
+        n = self.msg(data, 'length', restype=C.c_ulong)
+        return C.string_at(self.msg(data, 'bytes'), n) if n else b''
+
+    def _session(self, r, timeout):
+        """没有 NSURLConnection 时（以后的 iOS）：NSURLSession dataTaskWithRequest:completionHandler:，完成回调是用 ctypes 拼出来的全局 block"""
+        import threading
+        C = self.C
+        box, done = {}, threading.Event()
+        CB = C.CFUNCTYPE(None, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p)
+        def invoke(_blk, data, resp, err):
+            box['out'] = self._bytes(data)
+            if resp: self.msg(resp, 'retain')
+            if err: self.msg(err, 'retain')
+            box['resp'], box['err'] = resp, err
+            done.set()
+        cb = CB(invoke)
+        class Desc(C.Structure): _fields_ = [('reserved', C.c_ulong), ('size', C.c_ulong)]
+        class Block(C.Structure): _fields_ = [('isa', C.c_void_p), ('flags', C.c_int32), ('reserved', C.c_int32), ('invoke', C.c_void_p), ('desc', C.c_void_p)]
+        desc = Desc(0, C.sizeof(Block))
+        isa = C.addressof(C.c_char.in_dll(C.CDLL(None), '_NSConcreteGlobalBlock'))   # libSystem's global block class
+        blk = Block(isa, 1 << 28, 0, C.cast(cb, C.c_void_p).value, C.addressof(desc))
+        sess = self.msg(self.cls('NSURLSession'), 'sharedSession')
+        task = self.msg(sess, 'dataTaskWithRequest:completionHandler:', r, C.addressof(blk), argtypes=(C.c_void_p, C.c_void_p))
+        self.msg(task, 'resume')
+        if not done.wait(timeout + 30): self.msg(task, 'cancel'); raise PanError('网盘没有回应（超时）')
+        return box.get('resp'), box.get('err'), box.get('out', b'')
+
+
+class _Urllib:
+    """测试用（不是 iOS 的时候）：urllib + 存在文件里的 cookie"""
+    def __init__(self, cookie_file=None):
+        import http.cookiejar, urllib.request
+        self.jar = http.cookiejar.LWPCookieJar(cookie_file) if cookie_file else http.cookiejar.CookieJar()
+        if cookie_file and os.path.exists(cookie_file): self.jar.load(ignore_discard=True, ignore_expires=True)
+        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.file = cookie_file
+
+    def request(self, method, url, headers=None, body=None, timeout=120.0):
+        import urllib.error, urllib.request
+        req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+        try:
+            with self.op.open(req, timeout=timeout) as r: st, out = r.status, r.read()
+        except urllib.error.HTTPError as e: st, out = e.code, e.read()
+        except OSError as e: raise PanError(f'连不上网盘: {e}')
+        if self.file: self.jar.save(ignore_discard=True, ignore_expires=True)
+        return st, out
+
+
+_http = None
+def http():
+    global _http
+    if _http is None:
+        _http = _ObjC() if sys.platform == 'ios' else _Urllib(os.environ.get('NXIOS_PAN_COOKIES'))
+    return _http
+
+
+def _json(status, body, what):
+    try: d = json.loads(body.decode('utf-8')) if body else {}
+    except ValueError: d = {}
+    if status == 401 or status == 403: raise PanError('NOLOGIN' if status == 401 else (d.get('detail') if isinstance(d.get('detail'), str) else '没有权限'))
+    if status >= 400 or not isinstance(d, dict):
+        raise PanError(f'{what}失败（HTTP {status}）' + (f'：{d["detail"]}' if isinstance(d.get('detail'), str) else ''))
+    return d
+
+
+def api(path, method='GET', body=None):
+    b = json.dumps(body).encode() if body is not None else None
+    h = {'Accept': 'application/json'}
+    if b is not None: h['Content-Type'] = 'application/json'
+    st, out = http().request(method, BASE + path, h, b, 60.0)
+    return _json(st, out, path)
+
+
+# ---------------------------------------------------------------- 登录
+def login(home):
+    """有登录码文件 / 账号文件就登录（用过的登录码文件删掉）；然后确认已经登录"""
+    for n in sorted(os.listdir(home)):
+        m = CODE_RE.match(n)
+        if m:
+            p = os.path.join(home, n)
+            try: os.remove(p)
+            except OSError: pass
+            say(f'用登录码 {m.group(1)} 登录网盘…')
+            api('/pan/code', 'POST', {'code': m.group(1).upper()})
+            break
+    else:
+        acc = os.path.join(home, '网盘账号.txt')
+        if os.path.isfile(acc):
+            kv = {}
+            for line in open(acc, encoding='utf-8-sig', errors='replace'):
+                if '=' in line or '＝' in line:
+                    k, v = re.split('[=＝]', line, 1); kv[k.strip()] = v.strip()
+            user, pw = kv.get('账号') or kv.get('username'), kv.get('密码') or kv.get('password')
+            if user and pw:
+                try: return api('/cloud/api/me')
+                except PanError as e:
+                    if str(e) != 'NOLOGIN': raise
+                say(f'用账号 {user} 登录网盘…')
+                api('/pan/login', 'POST', {'username': user, 'password': pw})
+    try: return api('/cloud/api/me')
+    except PanError as e:
+        if str(e) == 'NOLOGIN':
+            raise PanError('还没有登录网盘：打开 MinaTool App 的云盘页，点「网页登录码」，'
+                           f'然后在“文件”App 里把「{HOME}」文件夹里的 登录码.txt 改名成那个码（例如 ABCD-2345.txt），再点一次「{HOME}」的转换')
+        raise
+
+
+# ---------------------------------------------------------------- 找游戏
+def browse(folder):
+    folders, files, off = [], [], 0
+    while True:
+        d = api('/cloud/api/browse?' + _q({'folder': folder, 'q': '', 'offset': off, 'sort': 'name', 'order': 'asc'}))
+        if off == 0: folders = d.get('folders') or []; path = d.get('path')
+        got = d.get('files') or []
+        files += got; off += len(got)
+        if not got or off >= int(d.get('total') or 0): return folders, files, path
+
+
+def _q(d):
+    import urllib.parse
+    return urllib.parse.urlencode(d)
+
+
+def find_games(limit=3000):
+    """网盘里放着游戏文件的文件夹 → [(文件夹路径, [文件…])]；网盘最上层直接放的游戏文件算一个「网盘根目录」"""
+    out, todo, seen = [], [('', '')], 0
+    while todo:
+        fid, path = todo.pop(0)
+        seen += 1
+        if seen > limit: say(f'网盘里文件夹太多，只看了前 {limit} 个'); break
+        folders, files, _ = browse(fid)
+        games = [f for f in files if f.get('name', '').lower().endswith(GAME_EXTS)]
+        if games: out.append((path or '网盘根目录', games))
+        todo += [(f['id'], (path + '/' if path else '') + f['name']) for f in folders if f.get('id')]
+    return out
+
+
+def _safe(n):
+    n = re.sub(r'[/\\:\0]', '_', n).strip().strip('.')
+    return n[:80] or '未命名'
+
+
+def _read_mark(p):
+    try:
+        if os.path.getsize(p) > 1 << 20: return None
+        d = json.load(open(p, encoding='utf-8'))
+        return d if isinstance(d, dict) and d.get('minatool_pan') else None
+    except (OSError, ValueError): return None
+
+
+def ensure_home(docs):
+    """转换器文件夹里的「网盘」入口：每次转换都确认它在（第一次装好新版、转换任意一个游戏后，列表里就有「网盘」）"""
+    home = os.path.join(docs, HOME)
+    os.makedirs(home, exist_ok=True)
+    m = os.path.join(home, MARK)
+    if not _read_mark(m):
+        with open(m, 'w', encoding='utf-8') as f: json.dump({'minatool_pan': 'home', 'note': '这不是游戏：对「网盘」点转换 = 刷新网盘里的游戏列表'}, f, ensure_ascii=False)
+    if not any(CODE_RE.match(n) for n in os.listdir(home)) and not os.path.exists(os.path.join(home, '登录码.txt')):
+        with open(os.path.join(home, '登录码.txt'), 'w', encoding='utf-8') as f: f.write('把这个文件改名成 MinaTool App 云盘页「网页登录码」显示的码，例如 ABCD-2345.txt\n')
+    with open(os.path.join(home, '网盘说明.txt'), 'w', encoding='utf-8') as f:
+        f.write(f'''MinaTool 云盘 → 转换器
+1. 登录（第一次，或者登录过期后）：MinaTool App 云盘页点「网页登录码」，在“文件”App 里把本文件夹里的「登录码.txt」改名成那个码（例如 ABCD-2345.txt）。
+   也可以放一个「网盘账号.txt」，内容两行：账号=你的账号  密码=你的密码（明文保存在本机）。
+2. 回到转换器，下拉刷新，对「{HOME}」点「转换」：这一步不打包，只是读网盘。网盘里每个放着游戏文件（nsp/nsz/xci/xcz）的文件夹，
+   都会在转换器里出现一个同名文件夹（里面的 {MARK} 是个记录，不是游戏）。一个游戏的本体、更新、DLC 要放在网盘的同一个文件夹里。
+3. 下拉刷新，对想玩的游戏点「转换」：先从网盘下载（转换器要一直开着，断了再点一次会接着下载），下载完照常打包。
+''')
+    return home
+
+
+def refresh(docs):
+    """对「网盘」点转换：登录、找游戏、在转换器文件夹里建占位"""
+    home = ensure_home(docs)
+    me = login(home)
+    say(f'网盘已登录：{me.get("username") or me.get("name") or ""}'.rstrip('：'))
+    games = find_games()
+    if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz）'); return 0
+    used, made = set(), 0
+    local = {}   # 网盘路径 → 已有的本地文件夹（转换完文件夹可能被改成了游戏名）
+    for n in os.listdir(docs):
+        mk = _read_mark(os.path.join(docs, n, MARK))
+        if mk and mk.get('minatool_pan') == 'game' and mk.get('path'): local[mk['path']] = n
+    for path, files in games:
+        if path in local and local[path] != _safe(path.rsplit('/', 1)[-1]):
+            used.add(local[path].lower()); say(f'  {local[path]}：已经在转换器里（网盘：{path}）'); continue
+        name = base = _safe(path.rsplit('/', 1)[-1] if path != '网盘根目录' else path)
+        k = 2
+        while name.lower() in used: name = f'{base} ({k})'; k += 1
+        used.add(name.lower())
+        d = os.path.join(docs, name)
+        total = sum(int(f.get('size') or 0) for f in files)
+        if os.path.isdir(d):
+            have = [n for n in os.listdir(d) if n.lower().endswith(GAME_EXTS) and n != MARK]
+            mk = _read_mark(os.path.join(d, MARK))
+            if have and not mk:
+                say(f'  {name}：转换器里已经有这个文件夹和游戏文件，不动它'); continue
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, MARK), 'w', encoding='utf-8') as f:
+            json.dump({'minatool_pan': 'game', 'path': path, 'files': [{'id': x['id'], 'name': x['name'], 'size': int(x.get('size') or 0)} for x in files]}, f, ensure_ascii=False, indent=1)
+        made += 1
+        say(f'  {name}：{len(files)} 个文件，{total / 2**30:.2f} GB（网盘：{path}）')
+    say(f'找到 {len(games)} 个游戏。回到转换器下拉刷新，对想要的游戏点「转换」：先下载，再打包')
+    return 0
+
+
+# ---------------------------------------------------------------- 下载
+def download(game_dir, mark):
+    files = mark.get('files') or []
+    need = sum(f['size'] for f in files if not _done(game_dir, f))
+    if need:
+        st = os.statvfs(game_dir); free = st.f_bavail * st.f_frsize
+        if free < need + (1 << 30): raise PanError(f'iPad 空间不够：要下载 {need / 2**30:.2f} GB，只剩 {free / 2**30:.2f} GB（还要留地方转换）')
+    for i, f in enumerate(files):
+        if _done(game_dir, f): say(f'网盘下载 {i + 1}/{len(files)}：{f["name"]} 已经下载过'); continue
+        _get(game_dir, f, i, len(files))
+    say('网盘下载完成')
+
+
+def _done(d, f):
+    p = os.path.join(d, _safe(f['name']))
+    return os.path.isfile(p) and (not f['size'] or os.path.getsize(p) == f['size'])
+
+
+def _get(d, f, i, n):
+    dst = os.path.join(d, _safe(f['name'])); part = dst + '.part'
+    size = f['size']; have = os.path.getsize(part) if os.path.isfile(part) else 0
+    if size and have > size: os.remove(part); have = 0
+    url = f'{BASE}/cloud/api/files/{f["id"]}/download'
+    t0, last, got0 = time.time(), 0.0, have
+    with open(part, 'ab') as out:
+        while not size or have < size:
+            end = have + CHUNK - 1
+            if size: end = min(end, size - 1)
+            for attempt in range(6):
+                try:
+                    st, body = http().request('GET', url, {'Range': f'bytes={have}-{end}'}, None, 300.0)
+                    if st == 401: raise PanError('NOLOGIN')
+                    if st not in (200, 206): raise PanError(f'下载 {f["name"]} 失败（HTTP {st}）')
+                    break
+                except PanError as e:
+                    if str(e) == 'NOLOGIN': raise PanError(f'网盘登录过期了：给「{HOME}」文件夹一个新的登录码（见 网盘说明.txt），再点一次转换，会接着下载')
+                    if attempt == 5: raise
+                    say(f'  {e}，{2 ** attempt} 秒后重试'); time.sleep(2 ** attempt)
+            if st == 200:   # 服务器没按范围给：整个文件
+                if have: out.truncate(0); out.seek(0); have = 0
+                out.write(body); have = len(body); size = size or have; break
+            if not body: raise PanError(f'下载 {f["name"]} 时网盘没给数据（{have} 字节处）')
+            out.write(body); have += len(body)
+            now = time.time()
+            if now - last > 2 or (size and have >= size):
+                last = now; sp = (have - got0) / max(now - t0, 0.001)
+                say(f'网盘下载 {i + 1}/{n}：{f["name"]} {have / 2**20:.0f}/{size / 2**20:.0f} MB（{sp / 2**20:.1f} MB/s）')
+            if not size: break
+    if size and os.path.getsize(part) != size: raise PanError(f'{f["name"]} 下载的大小不对（{os.path.getsize(part)} / {size}），再点一次转换重新下载')
+    os.replace(part, dst)
+
+
+# ---------------------------------------------------------------- 转换器的入口
+def before_build(nsp_dir):
+    """app.py 在转换前调用。返回：('home', rc) = 这是「网盘」入口，已处理，不打包；('game', 占位文件挪走后的路径) = 已下载好，照常转换；None = 普通游戏"""
+    docs = os.path.dirname(os.path.normpath(nsp_dir))
+    try: ensure_home(docs)
+    except OSError as e: say(f'nxios: 没能建「{HOME}」入口: {e}')
+    mark_p = os.path.join(nsp_dir, MARK)
+    mark = _read_mark(mark_p)
+    if not mark: return None
+    try:
+        if mark['minatool_pan'] == 'home': return 'home', refresh(docs)
+        download(nsp_dir, mark)
+    except PanError as e:
+        say(f'[RED] {e}'); return 'home', 1
+    # 转换时把占位挪开（引擎会把它当成坏掉的 NSP）；转换完 app.py 再放回来，让转换器继续列出这个文件夹（它只认 .nsp）
+    aside = os.path.join(nsp_dir, '.' + MARK + '.aside')
+    os.replace(mark_p, aside)
+    return 'game', aside
+
+
+def after_build(nsp_dir, aside):
+    try: os.replace(aside, os.path.join(nsp_dir, MARK))
+    except OSError: pass

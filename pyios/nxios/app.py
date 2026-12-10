@@ -48,11 +48,15 @@ def _run(job):
     dylibs = {'nx_extract': _entry(tools, 'nx_extract_run'), 'dmsh_xlate': _entry(tools, 'dmsh_xlate_run'), 'spirv-cross': _entry(spvc, 'nx_spirv_cross_run')}
     _check_modules()   # after LIBCAPSTONE_PATH: capstone finds its library through it
     os.environ['NXIOS_LAUNCHER_DEFAULTS'] = json.dumps(job.get('defaults') or {})   # nxios.pack: the game's launcher defaults (rotation, picture shape, LAN play)
-    from nxios import ipa, pack
+    from nxios import ipa, pack, pan
+    pre = pan.before_build(job['nsp_dir'])   # MinaTool 云盘: the 网盘 entry (refresh the list, no build), or a game still in the cloud (download it first)
+    if pre and pre[0] == 'home': return pre[1]
     pack.SEPARATE = None
     ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
     try: rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, [str(a) for a in job.get('args') or ()], bool(job.get('lang_fallback'))) or 0
     except SystemExit as e: rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    finally:
+        if pre: pan.after_build(job['nsp_dir'], pre[1])
     if rc == 0 and job.get('result'):
         try: _result(job['nsp_dir'], job['result'])
         except Exception as e: print(f'nxios: game name / icon not found ({e})', flush=True)

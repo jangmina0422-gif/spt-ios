@@ -36,3 +36,14 @@ for root in roots:
             with open(b + '.origin', 'w') as w: w.write(rel)
             n += 1
 print(f'{n} native modules moved into frameworks')
+
+# pycryptodome loads its own native parts with ctypes by file name (Crypto/.../_raw_x.<suffix>.so), not by import, so it does not follow a .fwork: taught to here.
+raw = os.path.join(app, 'python', 'site-packages', 'Crypto', 'Util', '_raw_api.py')
+if os.path.isfile(raw):
+    with open(raw, encoding='utf-8') as f: s = f.read()
+    old = "            if not os.path.isfile(full_name):\n"
+    new = ("            if not os.path.isfile(full_name) and full_name.endswith('.so') and os.path.isfile(full_name[:-3] + '.fwork'):   # spt-ios: moved into Frameworks/ (tools/frameworkify.py)\n"
+           "                with open(full_name[:-3] + '.fwork', encoding='utf-8') as fw: full_name = os.path.join(os.path.dirname(sys.executable), fw.read().strip())\n" + old)
+    if s.count(old) != 1: sys.exit(f'frameworkify: {raw}: the place for the .fwork lookup was not found')
+    with open(raw, 'w', encoding='utf-8') as f: f.write(s.replace(old, new))
+    print('pycryptodome: native parts found through .fwork')

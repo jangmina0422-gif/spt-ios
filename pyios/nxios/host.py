@@ -8,7 +8,7 @@
 #   lib/         libclang_rt.ios.a
 # 编译和链接都通过调用方给的 cc(argv) / ld(argv) 执行：手机上是 nxcc.dylib，云端核对时是官方 LLVM 21 的 clang / ld64.lld。
 # 两边用的是这里生成的同一套命令行。
-import hashlib, json, os
+import hashlib, json, os, shlex
 
 def load(kit):
     with open(os.path.join(kit, 'build.json'), encoding='utf-8') as f: return json.load(f)
@@ -55,6 +55,31 @@ def link_args(kit, b, objs, out, sysroot=None, extra=()):
     for f in b['frameworks']: a += ['-framework', f]
     return a + b['ldlibs'] + list(extra)
 
+def in_process(cc, a, tmpdir):
+    """汇编文件（.S）：clang 驱动会另起子进程跑 -cc1as，iOS 不许（posix_spawn: Operation not permitted）。
+    先用 -### 让驱动只打印它要跑的各步命令，再把每一步（-cc1 / -cc1as）直接交给进程内的 clang 执行；
+    中间临时文件改放到 tmpdir 里。"""
+    rc, msg = cc(a[:1] + ['-###'] + a[1:])
+    if rc != 0: return rc, msg
+    jobs = [shlex.split(l) for l in msg.splitlines() if l.startswith(' "')]
+    if not jobs: return 1, 'clang -### 没有给出命令:\n' + msg
+    ren = {}
+    for k, j in enumerate(jobs[:-1]):   # 前几步的输出是临时文件
+        if '-o' in j:
+            t = j[j.index('-o') + 1]
+            ren[t] = os.path.join(tmpdir, f'job{k}-' + os.path.basename(t))
+    out = []
+    for j in jobs:
+        if len(j) < 2 or j[1] not in ('-cc1', '-cc1as'):
+            return 1, '这一步不能在进程内执行: ' + ' '.join(j[:3])
+        rc, m = cc(['clang'] + [ren.get(x, x) for x in j[1:]])
+        out.append(m)
+        if rc != 0: break
+    for t in ren.values():
+        try: os.remove(t)
+        except OSError: pass
+    return rc, ''.join(out)
+
 def build(kit, dm, gen, work, cc, ld, embed=None, embed_flags='', out=None, sysroot=None, log=print, progress=None):
     """编出宿主可执行文件。gen = 放 game_profile.h 的目录；embed = gen_embed.py 生成的 .S（可选）。
     cc / ld 收到完整 argv，返回 (退出码, 输出文字)。返回可执行文件路径；失败抛 RuntimeError。"""
@@ -72,7 +97,7 @@ def build(kit, dm, gen, work, cc, ld, embed=None, embed_flags='', out=None, sysr
         else:
             o = os.path.join(od, src.replace('/', '__') + '.o'); a = compile_args(kit, b, dm, gen, src, o, sysroot); name = src
         if progress: progress(i, len(todo), name)
-        rc, msg = cc(a)
+        rc, msg = in_process(cc, a, od) if src is None else cc(a)
         if rc != 0: raise RuntimeError(f'编译 {name} 失败 ({rc}):\n{msg[-4000:]}')
         objs.append(o)
     out = out or os.path.join(work, 'DmIOS')

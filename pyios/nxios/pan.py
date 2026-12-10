@@ -169,8 +169,8 @@ def login(home):
             api('/pan/code', 'POST', {'code': m.group(1).upper()})
             break
     else:
-        acc = os.path.join(home, '网盘账号.txt')
-        if os.path.isfile(acc):
+        acc = next((p for p in (os.path.join(home, '网盘账号.txt'), os.path.join(os.path.dirname(home), '网盘账号.txt')) if os.path.isfile(p)), '')   # 「网盘」文件夹里，或转换器最上层
+        if acc:
             kv = {}
             for line in open(acc, encoding='utf-8-sig', errors='replace'):
                 if '=' in line or '＝' in line:
@@ -238,6 +238,13 @@ def ensure_home(docs):
     home = os.path.join(docs, HOME)
     os.makedirs(home, exist_ok=True)
     m = os.path.join(home, MARK)
+    if not _read_mark(m) and os.path.isfile(m) and os.path.getsize(m) < 1 << 20:
+        # 自己做的入口：把任意小文件（例如 网盘账号.txt）改名成 网盘.nsp 放在转换器最上层，转换器会把它移进「网盘」文件夹并列出来。
+        # 里面写着账号密码就存成 网盘账号.txt，再换成正式的占位
+        with open(m, 'rb') as f: raw = f.read()
+        text = raw.decode('utf-8-sig', 'replace')
+        if raw[:4] != b'PFS0' and ('账号' in text or 'username' in text) and not os.path.exists(os.path.join(home, '网盘账号.txt')):
+            with open(os.path.join(home, '网盘账号.txt'), 'w', encoding='utf-8') as f: f.write(text)
     if not _read_mark(m):
         with open(m, 'w', encoding='utf-8') as f: json.dump({'minatool_pan': 'home', 'note': '这不是游戏：对「网盘」点转换 = 刷新网盘里的游戏列表'}, f, ensure_ascii=False)
     if not any(CODE_RE.match(n) for n in os.listdir(home)) and not os.path.exists(os.path.join(home, '登录码.txt')):

@@ -318,11 +318,14 @@ def refresh(docs):
         local[mk['path']] = n
     used = set()
     for key, name0, files in games:
-        if key in local and local[key] != _safe(name0):
-            used.add(local[key].lower()); say(f'  {local[key]}：已经在转换器里（网盘：{key}）'); continue
         name = base = _safe(name0)
         k = 2
-        while name.lower() in used: name = f'{base} ({k})'; k += 1
+        while name.lower() in used or (name != local.get(key) and name in local.values()): name = f'{base} ({k})'; k += 1
+        if key in local and local[key] != name:
+            old = os.path.join(docs, local[key])
+            if os.listdir(old) == [MARK] and not os.path.exists(os.path.join(docs, name)):   # 还没下载过：换成现在的名字
+                os.replace(old, os.path.join(docs, name)); say(f'  {local[key]} 改名为 {name}')
+            else: name = local[key]   # 已经下载过 / 转换过（文件夹可能被改成了游戏名）：保留原来的文件夹，只更新要下载的文件
         used.add(name.lower())
         d = os.path.join(docs, name)
         total = sum(int(f.get('size') or 0) for f in files)

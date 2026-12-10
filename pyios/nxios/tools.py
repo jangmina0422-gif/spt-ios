@@ -8,6 +8,8 @@ import ctypes, os, shutil, subprocess, sys, tempfile, threading
 from .proc import tool, current, _which
 
 METAL_VERSION = 'Apple metal version nxios-msl (MSL source kept, compiled on the device by Metal)'
+SDK_VERSION = '27.0'   # the host kit's iOS SDK (Xcode 27)
+SDK_PATH = '/nonexistent/nxios-sdk'   # ipa.setup: the kit's sdk/ folder
 
 
 def _say(p, s): (p.out or sys.__stdout__).write(s + '\n')
@@ -17,8 +19,11 @@ def _err(p, s): (p.err or sys.__stderr__).write(s + '\n')
 @tool('xcrun')
 def xcrun(p):
     a = p.argv[1:]
-    while a and a[0] in ('-sdk', '--sdk', '-toolchain'): a = a[2:]
+    while a and a[0] in ('-sdk', '--sdk', '-toolchain', '--kill-cache', '-k', '--no-cache', '-n'): a = a[1:] if a[0] in ('--kill-cache', '-k', '--no-cache', '-n') else a[2:]
     if not a: _err(p, 'xcrun: no tool'); return 1
+    if a[0] == '--show-sdk-version': _say(p, SDK_VERSION); return 0   # the iOS SDK the host kit was made with (check_ios_sdk only asks that there is one)
+    if a[0] == '--show-sdk-build-version': _say(p, 'nxios'); return 0
+    if a[0] == '--show-sdk-path': _say(p, SDK_PATH); return 0
     t, a = a[0], a[1:]
     if t in ('metal', 'metallib') and a[:1] in (['--version'], ['-v']): _say(p, METAL_VERSION); return 0
     if t == 'metal':
@@ -43,6 +48,12 @@ def xcrun(p):
 def xcodebuild(p):
     if '-version' in p.argv: _say(p, 'Xcode nxios\nBuild version nxios (the app is linked on the device by nxcc)'); return 0
     _err(p, 'nxios: xcodebuild is not available (nxios.pack builds the app)'); return 1
+
+
+@tool('xcode-select')
+def xcode_select(p):
+    if '-p' in p.argv or '--print-path' in p.argv: _say(p, '/Applications/Xcode.app/Contents/Developer'); return 0
+    _err(p, f'nxios xcode-select: {p.argv[1:]}'); return 1
 
 
 @tool('which')

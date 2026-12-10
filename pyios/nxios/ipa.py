@@ -28,6 +28,7 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
         elif exe: tools.configure(name, 'exec', exe)
     from . import pack; proc.tool('bash')(pack.bash)
     pack.KIT = str(kit or RT / 'hostkit')
+    tools.SDK_PATH = os.path.join(pack.KIT, 'sdk')   # xcrun --show-sdk-path: the kit's copy of the iOS SDK
     if nxcc:
         from .cc import Nxcc
         pack.NXCC = Nxcc(str(nxcc))

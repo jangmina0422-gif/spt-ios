@@ -40,13 +40,13 @@ def _check_modules():   # the modules the engine's check imports, with the real 
 def _run(job):
     bundle, rt = job['bundle'], job['rt']
     print(f'nxios: converter {_stamp()}', flush=True)
-    _check_modules()
     os.makedirs(rt, exist_ok=True)
     _prepare_rt(bundle, rt)
     fw = os.path.join(bundle, 'Frameworks')
     os.environ['LIBCAPSTONE_PATH'] = os.path.join(fw, 'capstone.framework')   # tools/frameworkify.py put libcapstone.so there
     tools = os.path.join(fw, 'nxtools.dylib'); spvc = os.path.join(fw, 'nxspirv.dylib')
     dylibs = {'nx_extract': _entry(tools, 'nx_extract_run'), 'dmsh_xlate': _entry(tools, 'dmsh_xlate_run'), 'spirv-cross': _entry(spvc, 'nx_spirv_cross_run')}
+    _check_modules()   # after LIBCAPSTONE_PATH: capstone finds its library through it
     os.environ['NXIOS_LAUNCHER_DEFAULTS'] = json.dumps(job.get('defaults') or {})   # nxios.pack: the game's launcher defaults (rotation, picture shape, LAN play)
     from nxios import ipa
     ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))

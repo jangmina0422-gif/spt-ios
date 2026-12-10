@@ -289,6 +289,12 @@ def load_default(customKeysPath=None):
         keyfiles.extend(custom_keyfiles)
 
     keyScriptPath = Path(sys.argv[0]).resolve().parent
+    if sys.platform == "ios":   # spt-ios: this "process" is a thread of the app (nxios.proc); its working directory is the emulated one, not the app's
+        try:
+            from nxios import proc
+            keyScriptPath = Path(proc.current().cwd).joinpath(sys.argv[0]).resolve().parent
+        except Exception:
+            pass
     keyfiles.extend(
         [
             keyScriptPath / "prod.keys",

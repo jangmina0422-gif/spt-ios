@@ -265,7 +265,12 @@ final class Model: ObservableObject {
             guard let self else { return }
             self.tail(); self.timer?.invalidate(); self.timer = nil
             self.running = false; UIApplication.shared.isIdleTimerDisabled = false
-            if let err { self.result = "Python 启动失败：\(err)" }
+            if let err {
+                let ls = err.split(separator: "\n").map(String.init)
+                self.result = "Python 出错：\(ls.first ?? err)（完整错误在打包日志.txt）"
+                for l in ls { self.add(l, red: true) }
+                if let h = try? FileHandle(forWritingTo: log) { h.seekToEndOfFile(); h.write(("\n" + err + "\n").data(using: .utf8)!); try? h.close() }
+            }
             else if self.result.isEmpty {
                 if rc == 0 { self.result = "转换脚本已结束" }
                 else if let e = try? String(contentsOfFile: jf.path + ".err", encoding: .utf8), !e.isEmpty {

@@ -119,15 +119,14 @@ final class Model: ObservableObject {
     func ensureDocs() {
         try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
         let readme = docs.appendingPathComponent("使用说明.txt")
-        if !fm.fileExists(atPath: readme.path) {
-            let text = """
-            把 prod.keys 放在这个文件夹（和本说明同一层）。
-            每个游戏建一个文件夹，把 NSP（本体、更新、DLC）放进去；直接放在这里的单个 NSP 会自动移进新建的文件夹。
-            回到“Switch 转换”App，下拉刷新，点游戏开始转换。
+        let text = """
+        把 prod.keys 放在这个文件夹（和本说明同一层）。
+        每个游戏建一个文件夹，把 NSP（本体、更新、DLC）放进去；直接放在这里的单个 NSP 会自动移进新建的文件夹。
+        回到“Switch 转换”App，下拉刷新，点游戏开始转换。转换日志在游戏文件夹里的“打包日志.txt”。
 
-            """
-            try? text.write(to: readme, atomically: true, encoding: .utf8)
-        }
+        """
+        // 旧版本写的说明（日志文件名不对）也换成新的
+        if (try? String(contentsOf: readme, encoding: .utf8)) != text { try? text.write(to: readme, atomically: true, encoding: .utf8) }
     }
 
     func isDir(_ u: URL) -> Bool { (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false }

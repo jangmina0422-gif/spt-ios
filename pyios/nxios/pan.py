@@ -341,6 +341,16 @@ def refresh(docs):
     return 0
 
 
+def bar(what, done, total, t0):
+    """转换器 App 的进度区：一行就地更新的文字进度条（{"ev":"step"} 不会往日志里加行），带速度和还剩多久"""
+    total = max(total, 1); frac = min(done / total, 1.0); el = max(time.time() - t0, 0.001); sp = done / el
+    left = (total - done) / sp if sp > 0 and done < total else 0
+    eta = f'还剩约 {int(left // 60)} 分 {int(left % 60):02d} 秒' if left >= 60 else (f'还剩约 {int(left)} 秒' if left > 0 else '')
+    n = 20; k = int(frac * n)
+    txt = f'{what} {"█" * k}{"░" * (n - k)} {frac * 100:.0f}%  {done / 2**30:.2f} / {total / 2**30:.2f} GB  {sp / 2**20:.1f} MB/s' + (f'  {eta}' if eta else '')
+    print(json.dumps({'ev': 'step', 'step': txt}, ensure_ascii=False), flush=True)
+
+
 # ---------------------------------------------------------------- 下载
 def download(game_dir, mark):
     files = mark.get('files') or []
@@ -387,7 +397,7 @@ def _get(d, f, i, n):
             now = time.time()
             if now - last > 2 or (size and have >= size):
                 last = now; sp = (have - got0) / max(now - t0, 0.001)
-                say(f'网盘下载 {i + 1}/{n}：{f["name"]} {have / 2**20:.0f}/{size / 2**20:.0f} MB（{sp / 2**20:.1f} MB/s）')
+                bar(f'网盘下载 {i + 1}/{n}', have - got0, (size or have) - got0, t0)
             if not size: break
     if size and os.path.getsize(part) != size: raise PanError(f'{f["name"]} 下载的大小不对（{os.path.getsize(part)} / {size}），再点一次转换重新下载')
     os.replace(part, dst)
@@ -407,14 +417,14 @@ class Vfs:
     def __init__(self):
         import collections, concurrent.futures, socket, threading
         self.files = {}; self.cache = collections.OrderedDict(); self.inflight = {}
-        self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0
+        self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.total = 0; self.t0 = time.time()
         self.pool = concurrent.futures.ThreadPoolExecutor(self.AHEAD, thread_name_prefix='vfs-ahead')
         self.ss = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.ss.bind(('127.0.0.1', 0)); self.ss.listen(64)
         self.port = self.ss.getsockname()[1]
         threading.Thread(target=self._accept, name='vfs-accept', daemon=True).start()
 
-    def add(self, rel, fid, size): self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size)
+    def add(self, rel, fid, size): self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size); self.total += size
 
     def close(self):
         self.closed = True
@@ -509,9 +519,9 @@ class Vfs:
             with self.lock:
                 self.cache[key] = body; self.fetched += n
                 while len(self.cache) > self.KEEP: self.cache.popitem(last=False)
-                now = time.time(); show = now - self.last > 5
+                now = time.time(); show = now - self.last > 1
                 if show: self.last = now
-            if show: say(f'云盘读取：已读 {self.fetched / 2**30:.2f} GB')
+            if show: bar('云盘读取', min(self.fetched, self.total or self.fetched), self.total or self.fetched, self.t0)
             fut.set_result(body)
         except BaseException as e:
             fut.set_exception(e)

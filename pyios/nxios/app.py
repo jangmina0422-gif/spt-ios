@@ -48,14 +48,49 @@ def _run(job):
     dylibs = {'nx_extract': _entry(tools, 'nx_extract_run'), 'dmsh_xlate': _entry(tools, 'dmsh_xlate_run'), 'spirv-cross': _entry(spvc, 'nx_spirv_cross_run')}
     _check_modules()   # after LIBCAPSTONE_PATH: capstone finds its library through it
     os.environ['NXIOS_LAUNCHER_DEFAULTS'] = json.dumps(job.get('defaults') or {})   # nxios.pack: the game's launcher defaults (rotation, picture shape, LAN play)
-    from nxios import ipa
+    from nxios import ipa, pack
+    pack.SEPARATE = None
     ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
     try: rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, [str(a) for a in job.get('args') or ()], bool(job.get('lang_fallback'))) or 0
     except SystemExit as e: rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     if rc == 0 and job.get('result'):
         try: _result(job['nsp_dir'], job['result'])
         except Exception as e: print(f'nxios: game name / icon not found ({e})', flush=True)
+        if pack.SEPARATE:
+            try: _separate(job['nsp_dir'], *pack.SEPARATE)
+            except Exception as e: print(f'[RED] 没能放出外置游戏数据: {type(e).__name__}: {e}', flush=True); rc = 1
     return rc
+
+
+SEPARATE_DIR = '拷进游戏App的文件'
+
+
+def _place(src, dst):   # a hard link (no extra space; the build folder is on the same disk), else a copy
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, copy_function=_place); return dst
+    try: os.link(src, dst)
+    except OSError: shutil.copy2(src, dst)
+    if os.path.getsize(dst) != os.path.getsize(src): raise OSError(f'{dst}: size differs from {src}')
+    return dst
+
+
+def _separate(nsp_dir, romfs, aoc):
+    """--romfs separate: the game files the game app takes from its Documents (dm/ios main.m: Documents/romfs.img or a Documents/romfs folder,
+    and the DLC images Documents/aoc/<index>.img). They go into one folder in the game folder, laid out as they go into the game app's folder,
+    so the user copies its contents there with the Files app. (The Swift side's <name>-romfs folder stayed empty; it is no longer used.)"""
+    d = os.path.join(nsp_dir, SEPARATE_DIR)
+    shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    if not os.path.exists(romfs): raise FileNotFoundError(f'游戏数据不在 {romfs}')
+    _place(romfs, os.path.join(d, 'romfs.img' if os.path.isfile(romfs) else 'romfs'))
+    dlc = []
+    if aoc:
+        os.makedirs(os.path.join(d, 'aoc'))
+        for n in sorted(os.listdir(aoc)):
+            if n.startswith('.'): continue
+            _place(os.path.join(aoc, n), os.path.join(d, 'aoc', n)); dlc.append(n)
+    size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs)
+    print(f'外置游戏数据（{size / 2**20:.0f} MB）已放到「{SEPARATE_DIR}」文件夹：' + ('romfs.img' if os.path.isfile(romfs) else 'romfs/') + (f' + aoc/（DLC {len(dlc)} 个）' if dlc else ''), flush=True)
+    print(f'  装好游戏后，用“文件”App 把「{SEPARATE_DIR}」里面的东西全部拷进该游戏 App 的文件夹（和 env.txt 同一层）', flush=True)
 
 
 NACP_ORDER = (14, 13, 0, 2)   # the Windows tool's order for the folder name: Simplified Chinese, Traditional Chinese, American English, Japanese, then any
@@ -90,7 +125,7 @@ def _result(nsp_dir, out):   # what the app needs after a build: the game's name
         if not name and os.path.isfile(os.path.join(v, 'control.nacp')): name = _nacp_name(os.path.join(v, 'control.nacp'))
     for v in vs[::-1]:
         if os.path.isfile(os.path.join(v, 'icon.jpg')): icon = os.path.join(v, 'icon.jpg'); break
-    romfs = next((os.path.join(v, 'RomFS.img') for v in vs[::-1] if os.path.isfile(os.path.join(v, 'RomFS.img'))), '')   # --romfs separate: the image the game app takes as Documents/romfs.img
+    romfs = ''   # --romfs separate: the game files go out through _separate now, not the Swift side's <name>-romfs folder
     with open(out, 'w', encoding='utf-8') as f: json.dump({'name': name, 'icon': icon, 'romfs': romfs}, f, ensure_ascii=False)
 
 

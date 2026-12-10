@@ -54,6 +54,9 @@ def _launcher_defaults(path, spec):
     if done: t('launcher defaults from the converter: ' + ' '.join(done))
 
 
+SEPARATE = None   # (RomFS image or folder, DLC folder or '') of the last build with the game files left out of the IPA
+
+
 def build(env, sh, args):
     dm = os.path.abspath(os.path.join(os.path.dirname(sh), '..', '..'))
     py = sys.executable
@@ -232,6 +235,7 @@ def build(env, sh, args):
     maps = []
     beside = os.path.dirname(ROMFS)
     if copy == 'NO':
+        global SEPARATE; SEPARATE = (ROMFS, AOC if AOC and os.path.isdir(AOC) else '')   # nxios.app: puts them beside the IPA for the user to copy into the game app
         t('no game files in the IPA (DM_COPY_ROMFS=NO): the app takes Documents/romfs.img')
         if os.path.isfile(ROMFS):
             rid = run(py, '-I', f'{dm}/tools/romfs_image.py', '--identity', ROMFS, G, ver, PKG, what=f'identity of {ROMFS}')

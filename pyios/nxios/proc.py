@@ -16,6 +16,7 @@ class Proc:
     def __init__(self, argv, env, cwd, out, err):
         self.pid, self.argv, self.env, self.cwd, self.out, self.err = next(_ids), list(argv), dict(env), cwd, out, err
         self.killed = False
+        self.atexit = []   # (function, args, kwargs) registered while this process ran (atexit.register)
 
 
 ROOT = Proc([sys.executable], dict(os.environ), os.getcwd(), None, None)   # out / err None: the real streams
@@ -187,6 +188,11 @@ class Popen:
             try: traceback.print_exc(file=self.proc.err if self.proc.err is not None else sys.__stderr__)
             except Exception: pass
             rc = 1
+        for fn, a, k in reversed(self.proc.atexit):   # what the script registered with atexit: a real process runs it as it exits
+            try: fn(*a, **k)
+            except BaseException:
+                try: traceback.print_exc(file=self.proc.err if self.proc.err is not None else sys.__stderr__)
+                except Exception: pass
         for s in self._mine:
             try: s.flush(); s.close()
             except Exception: pass
@@ -261,6 +267,24 @@ def install(bin_dir=None):
     sys.__class__ = _Sys
     os.environ = _Environ()
     subprocess.Popen = Popen
+    # atexit: a script's handlers run when its process (thread) ends; the app's own stay with Python's atexit
+    import atexit
+    _reg, _unreg = atexit.register, atexit.unregister
+    def register(fn, *a, **k):
+        p = current()
+        if p is ROOT: return _reg(fn, *a, **k)
+        p.atexit.append((fn, a, k)); return fn
+    def unregister(fn):
+        p = current(); p.atexit[:] = [x for x in p.atexit if x[0] is not fn]; _unreg(fn)
+    atexit.register, atexit.unregister = register, unregister
+    # signal: only the main thread may set a handler, and a script's process is a thread. Its handlers (SIGTERM / SIGINT → exit) would only matter for kill, which a thread
+    # cannot get anyway (see the header): off the main thread the call is recorded nowhere and returns the default
+    import signal
+    _signal = signal.signal
+    def sig(signum, handler):
+        if threading.current_thread() is threading.main_thread(): return _signal(signum, handler)
+        return signal.SIG_DFL
+    signal.signal = sig
     from . import pools; pools.install()
 
 

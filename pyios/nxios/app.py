@@ -26,8 +26,14 @@ def _entry(lib, sym):
 
 def _stamp():   # which converter build this is: the commit of pyios (written by the build or tools/patch_ipa.py), so a log shows whether the new app was installed
     try:
-        with open(os.path.join(os.path.dirname(__file__), 'STAMP'), encoding='utf-8') as f: return f.read().strip()
+        with open(os.path.join(os.path.dirname(__file__), 'STAMP'), encoding='utf-8') as f: s = f.read().strip()
     except OSError: return 'unknown'
+    import calendar, re, time   # 打包时写的是 UTC：换成这台 iPad 的本地时间
+    m = re.search(r'(\d{4}-\d\d-\d\d \d\d:\d\d) UTC', s)
+    if m:
+        try: s = s.replace(m.group(0), time.strftime('%Y-%m-%d %H:%M', time.localtime(calendar.timegm(time.strptime(m.group(1), '%Y-%m-%d %H:%M')))))
+        except ValueError: pass
+    return s
 
 
 def _check_modules():   # the modules the engine's check imports, with the real reason when one fails (its own message says only "missing")

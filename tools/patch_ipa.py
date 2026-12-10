@@ -7,7 +7,7 @@ import os, sys, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = os.path.join(ROOT, 'pyios')
-SHIPPED = ('nxios', 'nsz', 'zstandard.py', 'enlighten.py', 'fontTools', 'zbic.py')   # what .github/workflows/converter-ios.yml copies into <App>/pyios
+SHIPPED = ('nxios', 'nsz', 'zstandard.py', 'enlighten.py', 'fontTools')   # what .github/workflows/converter-ios.yml copies into <App>/pyios
 src, dst = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(src) as zi:
     app = next(n.split('/')[1] for n in zi.namelist() if n.startswith('Payload/') and n.count('/') >= 2)
@@ -31,12 +31,26 @@ with zipfile.ZipFile(src) as zi:
     dylib = os.path.join(tmp, 'nxvfs.dylib')
     subprocess.run(['sh', os.path.join(ROOT, 'tools', 'build_nxvfs.sh'), os.path.join(tmp, 'sdk'), dylib], check=True)
     new[f'Payload/{app}/Frameworks/nxvfs.dylib'] = dylib
+    # zbic（Switch 系统 22+ / Switch 2 游戏）：真的扩展替换 pyios/zbic.py 那个只会报错的替身
+    pyfw = os.path.join(tmp, 'fw', 'Python.framework'); os.makedirs(pyfw, exist_ok=True)
+    with open(os.path.join(pyfw, 'Python'), 'wb') as f: f.write(zi.read(f'Payload/{app}/Frameworks/Python.framework/Python'))
+    inc = subprocess.run(['uv', 'run', '--no-project', '--python', '3.14', 'python', '-c', "import sysconfig;print(sysconfig.get_paths()['include'])"], capture_output=True, text=True).stdout.strip()
+    zd = os.path.join(tmp, 'zbic')
+    subprocess.run(['sh', os.path.join(ROOT, 'tools', 'build_zbic_ios.sh'), os.path.join(tmp, 'sdk'), os.path.join(tmp, 'fw'), inc, zd], check=True)
+    zfw = f'Payload/{app}/Frameworks/zbic.framework/'
+    with open(os.path.join(zd, 'zbic.origin'), 'w') as f: f.write('python/site-packages/zbic.cpython-314-iphoneos.so')
+    with open(os.path.join(zd, 'zbic.fwork'), 'w') as f: f.write('Frameworks/zbic.framework/zbic')
+    plist = zi.read(f'Payload/{app}/Frameworks/lz4.block._block.framework/Info.plist').decode().replace('lz4.block._block', 'zbic').replace('lz4.block.-block', 'zbic')
+    with open(os.path.join(zd, 'Info.plist'), 'w') as f: f.write(plist)
+    for n in ('zbic', 'zbic.origin', 'Info.plist', 'LICENSE'): new[zfw + n] = os.path.join(zd, n)
+    new[f'Payload/{app}/python/site-packages/zbic.cpython-314-iphoneos.fwork'] = os.path.join(zd, 'zbic.fwork')
+    natives = {k for k in new if not k.startswith(pre)}
     fw = f'Payload/{app}/Frameworks/nxvfs.dylib'
     changed = added = removed = 0
     with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zo:
         for info in zi.infolist():
             n = info.filename
-            if n == fw:
+            if n in natives:
                 data = open(new.pop(n), 'rb').read(); changed += data != zi.read(n); zo.writestr(info, data); continue
             if n.startswith(pre) and not n.endswith('/'):
                 if n not in new: removed += 1; continue   # gone from the checkout
@@ -45,6 +59,6 @@ with zipfile.ZipFile(src) as zi:
                 zo.writestr(info, data); continue
             zo.writestr(info, zi.read(n))
         for n, f in sorted(new.items()):
-            i = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0)); i.external_attr = (0o100755 if n.endswith('.dylib') else 0o100644) << 16; i.compress_type = zipfile.ZIP_DEFLATED
+            i = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0)); i.external_attr = (0o100755 if n.endswith(('.dylib', '/zbic')) else 0o100644) << 16; i.compress_type = zipfile.ZIP_DEFLATED
             zo.writestr(i, open(f, 'rb').read()); added += 1
 print(f'{changed} changed, {added} added, {removed} removed → {dst}')

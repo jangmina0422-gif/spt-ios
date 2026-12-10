@@ -11,7 +11,7 @@ import json, os, re, shutil, sys, time
 BASE = os.environ.get('NXIOS_PAN_BASE', 'https://api-r905qr.mina.center')
 HOME = '网盘'                    # 转换器文件夹里的入口文件夹
 MARK = '网盘.nsp'                # 占位文件（入口和每个网盘游戏都用这个名字）
-GAME_EXTS = ('.nsp', '.nsz', '.xci', '.xcz')
+GAME_EXTS = ('.nsp', '.nsz', '.xci', '.xcz', '.nup')   # .nup：Switch 2 等打包成一个 NUP 容器的游戏（本体、更新、DLC 在一个文件里）
 CHUNK = 32 << 20                 # 每次请求下载 32 MB（NSURLConnection 一次把内容放进内存）
 CODE_RE = re.compile(r'^([A-Za-z0-9]{4}-[A-Za-z0-9]{4})(\.txt)?$')
 
@@ -77,6 +77,8 @@ class _ObjC:
             if not resp:
                 why = self.pystr(self.msg(err, 'localizedDescription')) if err else '没有回应'
                 raise PanError(f'连不上网盘: {why}')
+            fu = self.msg(resp, 'URL')   # 跟随重定向后的最终地址（云盘文件真正所在的腾讯云 COS）
+            _tls.final = self.pystr(self.msg(fu, 'absoluteString')) if fu else url
             return self.msg(resp, 'statusCode', restype=C.c_long), out
         finally:
             self.objc.objc_autoreleasePoolPop(pool)
@@ -126,11 +128,18 @@ class _Urllib:
         import urllib.error, urllib.request
         req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
         try:
-            with self.op.open(req, timeout=timeout) as r: st, out = r.status, r.read()
-        except urllib.error.HTTPError as e: st, out = e.code, e.read()
+            with self.op.open(req, timeout=timeout) as r: st, out = r.status, r.read(); _tls.final = r.geturl()
+        except urllib.error.HTTPError as e: st, out = e.code, e.read(); _tls.final = url
         except OSError as e: raise PanError(f'连不上网盘: {e}')
         if self.file: self.jar.save(ignore_discard=True, ignore_expires=True)
         return st, out
+
+
+import threading as _threading
+_tls = _threading.local()   # 每个线程最近一次请求的最终地址
+
+
+def final_url(): return getattr(_tls, 'final', '')
 
 
 _http = None
@@ -200,13 +209,22 @@ def login(home):
 
 # ---------------------------------------------------------------- 找游戏
 def browse(folder):
-    folders, files, off = [], [], 0
-    while True:
+    """一个文件夹里的全部子文件夹和文件（分页取完：文件夹也可能分在几页里，按 id 去重）"""
+    folders, files, seen, off, path = [], [], set(), 0, None
+    for _ in range(500):
         d = api('/cloud/api/browse?' + _q({'folder': folder, 'q': '', 'offset': off, 'sort': 'name', 'order': 'asc'}))
-        if off == 0: folders = d.get('folders') or []; path = d.get('path')
+        if path is None: path = d.get('path')
+        new = 0
+        for f in d.get('folders') or []:
+            k = ('d', f.get('id'))
+            if k not in seen: seen.add(k); folders.append(f); new += 1
         got = d.get('files') or []
-        files += got; off += len(got)
-        if not got or off >= int(d.get('total') or 0): return folders, files, path
+        for f in got:
+            k = ('f', f.get('id'))
+            if k not in seen: seen.add(k); files.append(f); new += 1
+        off += len(got)
+        if not got or not new or off >= int(d.get('total') or 0): break
+    return folders, files, path
 
 
 def _q(d):
@@ -216,7 +234,7 @@ def _q(d):
 
 def find_games(limit=3000):
     """网盘里放着游戏文件的文件夹 → [(文件夹路径, [文件…])]；网盘最上层直接放的游戏文件算一个「网盘根目录」"""
-    out, todo, seen = [], [('', '')], 0
+    out, todo, seen, listing, other = [], [('', '')], 0, [], 0
     while todo:
         fid, path = todo.pop(0)
         seen += 1
@@ -224,8 +242,17 @@ def find_games(limit=3000):
         folders, files, _ = browse(fid)
         games = [f for f in files if f.get('name', '').lower().endswith(GAME_EXTS)]
         if games: out.append((path or '网盘根目录', games))
+        listing.append(f'[{path or "网盘根目录"}]  {len(folders)} 个文件夹，{len(files)} 个文件')
+        for f in files:
+            ok = f in games; other += not ok
+            listing.append(f'  {"游戏 " if ok else "     "}{f.get("name")}  {int(f.get("size") or 0) / 2**30:.2f} GB')
         todo += [(f['id'], (path + '/' if path else '') + f['name']) for f in folders if f.get('id')]
+    global LISTING; LISTING = listing
+    say(f'网盘里看了 {seen} 个文件夹：{sum(len(g) for _, g in out)} 个游戏文件，{other} 个别的文件（清单见「{HOME}」文件夹里的 网盘文件清单.txt）')
     return out
+
+
+LISTING = []
 
 
 def _safe(n):
@@ -307,6 +334,10 @@ def refresh(docs):
     me = login(home)
     say(f'网盘已登录：{me.get("username") or me.get("name") or ""}'.rstrip('：'))
     games = group(find_games())
+    try:
+        with open(os.path.join(home, '网盘文件清单.txt'), 'w', encoding='utf-8') as f:
+            f.write('网盘里的全部文件夹和文件（标「游戏」的是认得的游戏文件：' + ' '.join(GAME_EXTS) + '）\n\n' + '\n'.join(LISTING) + '\n')
+    except OSError: pass
     if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz）'); return 0
     keys = {k for k, _, _ in games}
     local = {}   # 网盘路径 → 已有的本地文件夹（转换完文件夹可能被改成了游戏名）
@@ -341,14 +372,24 @@ def refresh(docs):
     return 0
 
 
-def bar(what, done, total, t0):
-    """转换器 App 的进度区：一行就地更新的文字进度条（{"ev":"step"} 不会往日志里加行），带速度和还剩多久"""
-    total = max(total, 1); frac = min(done / total, 1.0); el = max(time.time() - t0, 0.001); sp = done / el
-    left = (total - done) / sp if sp > 0 and done < total else 0
-    eta = f'还剩约 {int(left // 60)} 分 {int(left % 60):02d} 秒' if left >= 60 else (f'还剩约 {int(left)} 秒' if left > 0 else '')
-    n = 20; k = int(frac * n)
-    txt = f'{what} {"█" * k}{"░" * (n - k)} {frac * 100:.0f}%  {done / 2**30:.2f} / {total / 2**30:.2f} GB  {sp / 2**20:.1f} MB/s' + (f'  {eta}' if eta else '')
-    print(json.dumps({'ev': 'step', 'step': txt}, ensure_ascii=False), flush=True)
+class Bar:
+    """转换器 App 的进度区：一行就地更新的进度条（{"ev":"step"} 不会往日志里加行）：一长条，百分比、速度（最近 10 秒）、还剩多久"""
+    def __init__(self, what): self.what, self.hist, self.last = what, [], 0.0
+
+    def show(self, done, total, force=False):
+        now = time.time()
+        if not force and now - self.last < 1: return
+        self.last = now
+        self.hist.append((now, done)); self.hist = [h for h in self.hist if now - h[0] <= 10] or [(now, done)]
+        t0, d0 = self.hist[0]; sp = (done - d0) / (now - t0) if now - t0 >= 2 else 0
+        total = max(total, done, 1); frac = done / total
+        n = 30; k = int(frac * n)
+        txt = f'{self.what}  {"━" * k}{"─" * (n - k)}  {frac * 100:.0f}%  {done / 2**30:.2f} / {total / 2**30:.2f} GB'
+        if sp > 0: txt += f'  {sp / 2**20:.1f} MB/s'
+        if sp > 0 and done < total:
+            left = (total - done) / sp
+            txt += f'  还剩约 {int(left // 60)} 分钟' if left >= 90 else f'  还剩约 {int(left)} 秒'
+        print(json.dumps({'ev': 'step', 'step': txt}, ensure_ascii=False), flush=True)
 
 
 # ---------------------------------------------------------------- 下载
@@ -374,7 +415,7 @@ def _get(d, f, i, n):
     size = f['size']; have = os.path.getsize(part) if os.path.isfile(part) else 0
     if size and have > size: os.remove(part); have = 0
     url = f'{BASE}/cloud/api/files/{f["id"]}/download'
-    t0, last, got0 = time.time(), 0.0, have
+    t0, last, got0 = time.time(), 0.0, have; pb = Bar(f'网盘下载 {i + 1}/{n}')
     with open(part, 'ab') as out:
         while not size or have < size:
             end = have + CHUNK - 1
@@ -397,7 +438,7 @@ def _get(d, f, i, n):
             now = time.time()
             if now - last > 2 or (size and have >= size):
                 last = now; sp = (have - got0) / max(now - t0, 0.001)
-                bar(f'网盘下载 {i + 1}/{n}', have - got0, (size or have) - got0, t0)
+                pb.show(have, size or have)
             if not size: break
     if size and os.path.getsize(part) != size: raise PanError(f'{f["name"]} 下载的大小不对（{os.path.getsize(part)} / {size}），再点一次转换重新下载')
     os.replace(part, dst)
@@ -412,19 +453,35 @@ class Vfs:
     """给 nxvfs.dylib（nxvfs/nxvfs.c）读云盘文件：只在本机 127.0.0.1 上听，协议和安卓版（mina2 Cloud.Vfs）一样。
     请求一行 "<相对路径>\t<偏移>\t<长度>\n"，回答 8 字节小端 int64 n（>= 0 后跟 n 字节；< 0 是 -errno）。
     按 4 MB 的块从云盘取（HTTP Range），顺着往后预读 6 块（6 条连接同时下），最近用过的 48 块留在内存里"""
-    B, KEEP, AHEAD, MAXREQ = 4 << 20, 48, 6, 16 << 20
+    B, KEEP, AHEAD, MAXREQ = 4 << 20, 40, 12, 16 << 20
 
     def __init__(self):
         import collections, concurrent.futures, socket, threading
         self.files = {}; self.cache = collections.OrderedDict(); self.inflight = {}
-        self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.total = 0; self.t0 = time.time()
+        self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.urls = {}; self.got = {}; self.bar = Bar('云盘读取')
         self.pool = concurrent.futures.ThreadPoolExecutor(self.AHEAD, thread_name_prefix='vfs-ahead')
         self.ss = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.ss.bind(('127.0.0.1', 0)); self.ss.listen(64)
         self.port = self.ss.getsockname()[1]
         threading.Thread(target=self._accept, name='vfs-accept', daemon=True).start()
 
-    def add(self, rel, fid, size): self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size); self.total += size
+    def add(self, rel, fid, size): self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size)
+
+    def progress(self, force=False):   # 只算转换程序真的在读的文件（例如更新包已经解压过、这次不读，就不算进去）
+        with self.lock: done = sum(self.got.values()); total = sum(self.files[r][1] for r in self.got)
+        if total: self.bar.show(min(done, total), total, force)
+
+    def _url(self, rel, api_url, stale=None):
+        """文件真正的下载地址（云盘服务器重定向到的腾讯云 COS 地址）：问一次记下来，以后每块直接找 COS，不再绕云盘服务器"""
+        with self.lock:
+            u = self.urls.get(rel)
+            if u and u != stale: return u
+        st, _ = http().request('GET', api_url, {'Range': 'bytes=0-0'}, None, 60.0)
+        if st == 401: raise PanError('网盘登录过期了：重新登录后再点转换')
+        u = final_url() if st in (200, 206) else ''
+        if not u or u.startswith(BASE): u = api_url
+        with self.lock: self.urls[rel] = u
+        return u
 
     def close(self):
         self.closed = True
@@ -503,11 +560,13 @@ class Vfs:
     def _fetch(self, rel, src, i, fut):
         key = (rel, i)
         try:
-            url, size = src; frm = i * self.B; n = min(self.B, size - frm)
+            api_url, size = src; frm = i * self.B; n = min(self.B, size - frm); url = None
             for attempt in range(6):
                 if self.closed: raise PanError('已停止')
                 try:
+                    url = self._url(rel, api_url, stale=url if attempt else None)
                     st, body = http().request('GET', url, {'Range': f'bytes={frm}-{frm + n - 1}'}, None, 120.0)
+                    if st in (401, 403) and url != api_url: raise PanError(f'下载地址过期（HTTP {st}），换新的')
                     if st == 401: raise PanError('网盘登录过期了：重新登录后再点转换')
                     if st == 200 and frm == 0 and len(body) == size: body = body[:n]
                     elif st != 206: raise PanError(f'HTTP {st}')
@@ -517,11 +576,9 @@ class Vfs:
                     if '登录' in str(e) or attempt == 5: raise
                     time.sleep(0.5 * 2 ** attempt)
             with self.lock:
-                self.cache[key] = body; self.fetched += n
+                self.cache[key] = body; self.fetched += n; self.got[rel] = self.got.get(rel, 0) + n
                 while len(self.cache) > self.KEEP: self.cache.popitem(last=False)
-                now = time.time(); show = now - self.last > 1
-                if show: self.last = now
-            if show: bar('云盘读取', min(self.fetched, self.total or self.fetched), self.total or self.fetched, self.t0)
+            self.progress()
             fut.set_result(body)
         except BaseException as e:
             fut.set_exception(e)

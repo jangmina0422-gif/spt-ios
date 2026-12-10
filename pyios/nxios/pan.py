@@ -72,6 +72,8 @@ class _ObjC:
                 resp, err = resp.value, err.value
                 out = self._bytes(data)
             else: resp, err, out = self._session(r, timeout)
+            if not resp and err and self.msg(err, 'code', restype=C.c_long) == -1012:
+                return 401, out   # NSURLErrorUserCancelledAuthentication: what the system makes of a 401 answer (no login) when nobody handles the challenge
             if not resp:
                 why = self.pystr(self.msg(err, 'localizedDescription')) if err else '没有回应'
                 raise PanError(f'连不上网盘: {why}')
@@ -166,7 +168,10 @@ def login(home):
             try: os.remove(p)
             except OSError: pass
             say(f'用登录码 {m.group(1)} 登录网盘…')
-            api('/pan/code', 'POST', {'code': m.group(1).upper()})
+            try: api('/pan/code', 'POST', {'code': m.group(1).upper()})
+            except PanError as e:
+                if str(e) == 'NOLOGIN': raise PanError(f'登录码 {m.group(1)} 不对或已经过期：在 App 里重新取一个')
+                raise
             break
     else:
         acc = next((p for p in (os.path.join(home, '网盘账号.txt'), os.path.join(os.path.dirname(home), '网盘账号.txt')) if os.path.isfile(p)), '')   # 「网盘」文件夹里，或转换器最上层
@@ -181,7 +186,10 @@ def login(home):
                 except PanError as e:
                     if str(e) != 'NOLOGIN': raise
                 say(f'用账号 {user} 登录网盘…')
-                api('/pan/login', 'POST', {'username': user, 'password': pw})
+                try: api('/pan/login', 'POST', {'username': user, 'password': pw})
+                except PanError as e:
+                    if str(e) == 'NOLOGIN': raise PanError(f'网盘账号或密码不对（{os.path.basename(acc)} 里的 账号={user}）')
+                    raise
     try: return api('/cloud/api/me')
     except PanError as e:
         if str(e) == 'NOLOGIN':

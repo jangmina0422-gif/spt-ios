@@ -8,7 +8,7 @@ from multiprocessing import Process, Manager
 from nsz.Fs import Pfs0, Hfs0, Nca, Nsp, Type, Xci
 import enlighten
 
-if hasattr(sys, "getandroidapilevel"):
+if hasattr(sys, "getandroidapilevel") or sys.platform == "ios":   # spt-ios: no shared memory on iOS either
     from nsz.ThreadSafeCounterManager import Counter
 else:
     from nsz.ThreadSafeCounterSharedMemory import Counter

@@ -49,7 +49,7 @@ class VerificationFailed:
         self.in_file = in_file
 
 
-if hasattr(sys, "getandroidapilevel"):
+if hasattr(sys, "getandroidapilevel") or sys.platform == "ios":   # spt-ios: no shared memory on iOS either
     from nsz.ThreadSafeCounterManager import Counter
 else:
     from nsz.ThreadSafeCounterSharedMemory import Counter

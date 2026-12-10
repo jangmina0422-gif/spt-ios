@@ -416,3 +416,35 @@ def before_build(nsp_dir):
 def after_build(nsp_dir, aside):
     try: os.replace(aside, os.path.join(nsp_dir, MARK))
     except OSError: pass
+
+
+def cleanup(nsp_dir, result_file=None):
+    """网盘的游戏转换成功后：删掉从网盘下载的文件和 <id>_build 工作文件夹（解包、缓存），省 iPad 空间；
+    IPA、外置数据（「拷进游戏App的文件」里是硬链接，删工作文件夹不影响它）和占位留着（以后再转换会重新下载）。
+    转换器 App 收尾时要拷游戏图标：先把图标挪出工作文件夹，改写 result.json 里的路径"""
+    mark = _read_mark(os.path.join(nsp_dir, MARK)) or {}
+    if result_file and os.path.isfile(result_file):
+        try:
+            r = json.load(open(result_file, encoding='utf-8'))
+            icon = r.get('icon') or ''
+            if icon and os.path.isfile(icon) and os.path.abspath(icon).startswith(os.path.abspath(nsp_dir) + os.sep):
+                keep = os.path.join(nsp_dir, '.icon-from-pan.jpg'); shutil.copy2(icon, keep); r['icon'] = keep
+                with open(result_file, 'w', encoding='utf-8') as f: json.dump(r, f, ensure_ascii=False)
+        except (OSError, ValueError): pass
+    freed = 0
+    def rm(p):
+        nonlocal freed
+        if os.path.isdir(p) and not os.path.islink(p):
+            for r_, _, fs in os.walk(p):
+                for f in fs:
+                    try: st = os.lstat(os.path.join(r_, f)); freed += st.st_size if st.st_nlink == 1 else 0
+                    except OSError: pass
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.lexists(p):
+            try: freed += os.path.getsize(p); os.remove(p)
+            except OSError: pass
+    for f in mark.get('files') or []:
+        rm(os.path.join(nsp_dir, _safe(f['name']))); rm(os.path.join(nsp_dir, _safe(f['name']) + '.part'))
+    for n in os.listdir(nsp_dir):
+        if n.endswith('_build') or n.endswith('-work'): rm(os.path.join(nsp_dir, n))
+    say(f'已删掉从网盘下载的游戏文件和工作文件，腾出 {freed / 2**30:.2f} GB（再转换这个游戏会重新下载）')

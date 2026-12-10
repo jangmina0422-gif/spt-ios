@@ -63,6 +63,9 @@ def _run(job):
         if pack.SEPARATE:
             try: _separate(job['nsp_dir'], *pack.SEPARATE)
             except Exception as e: print(f'[RED] 没能放出外置游戏数据: {type(e).__name__}: {e}', flush=True); rc = 1
+    if rc == 0 and pre and os.path.isfile(job['out']):   # 网盘的游戏：做好了就删掉下载的游戏文件和工作文件，只留 IPA（和外置数据）
+        try: pan.cleanup(job['nsp_dir'], job.get('result'))
+        except Exception as e: print(f'nxios: 清理下载的文件时出错: {type(e).__name__}: {e}', flush=True)
     return rc
 
 

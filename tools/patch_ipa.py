@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+# Replaces the app's Python files (pyios/: nxios, nsz and the stand-ins) in a built SPTConvert.ipa with this checkout's, without a Mac:
+# they are plain files in the bundle and the IPA is unsigned (the user's signing app signs it). Native code, the engine (rt/) and Info.plist are not touched.
+# Usage: tools/patch_ipa.py <in.ipa> <out.ipa>
+import os, sys, zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY = os.path.join(ROOT, 'pyios')
+SHIPPED = ('nxios', 'nsz', 'zstandard.py', 'enlighten.py')   # what .github/workflows/converter-ios.yml copies into <App>/pyios
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(src) as zi:
+    app = next(n.split('/')[1] for n in zi.namelist() if n.startswith('Payload/') and n.count('/') >= 2)
+    pre = f'Payload/{app}/pyios/'
+    new = {}
+    for top in SHIPPED:
+        p = os.path.join(PY, top)
+        files = [p] if os.path.isfile(p) else [os.path.join(d, f) for d, ds, fs in os.walk(p) if '__pycache__' not in d for f in fs if not f.endswith('.pyc')]
+        for f in files: new[pre + os.path.relpath(f, PY).replace(os.sep, '/')] = f
+    changed = added = removed = 0
+    with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zo:
+        for info in zi.infolist():
+            n = info.filename
+            if n.startswith(pre) and not n.endswith('/'):
+                if n not in new: removed += 1; continue   # gone from the checkout
+                data = open(new.pop(n), 'rb').read()
+                if data != zi.read(n): changed += 1
+                zo.writestr(info, data); continue
+            zo.writestr(info, zi.read(n))
+        for n, f in sorted(new.items()):
+            i = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0)); i.external_attr = 0o100644 << 16; i.compress_type = zipfile.ZIP_DEFLATED
+            zo.writestr(i, open(f, 'rb').read()); added += 1
+print(f'{changed} changed, {added} added, {removed} removed → {dst}')

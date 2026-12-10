@@ -39,6 +39,7 @@ jobs:
           mkdir -p $APP/Frameworks
           cp -R dl/py-ios/Python.framework $APP/Frameworks/ && rm -rf $APP/Frameworks/Python.framework/Headers
           cp dl/nxtools.dylib dl/nxspirv.dylib dl/nxcc.dylib $APP/Frameworks/
+          xcrun -sdk iphoneos clang -target arm64-apple-ios15.0 -O2 -dynamiclib -install_name @rpath/nxvfs.dylib -o $APP/Frameworks/nxvfs.dylib nxvfs/nxvfs.c   # cloud games read while converting (nxios/pan.py)
           mkdir -p $APP/python/lib && cp -R dl/py-ios/lib/python3.14 $APP/python/lib/
           (cd $APP/python/lib/python3.14 && rm -rf test idlelib tkinter turtledemo turtle.py ensurepip pydoc_data config-3.14-* site-packages)
           cp -R dl/site-packages $APP/python/site-packages

@@ -267,7 +267,7 @@ def ensure_home(docs):
    也可以放一个「网盘账号.txt」，内容两行：账号=你的账号  密码=你的密码（明文保存在本机）。
 2. 回到转换器，下拉刷新，对「{HOME}」点「转换」：这一步不打包，只是读网盘。网盘里每个放着游戏文件（nsp/nsz/xci/xcz）的文件夹，
    都会在转换器里出现一个同名文件夹（里面的 {MARK} 是个记录，不是游戏）。一个游戏的本体、更新、DLC 要放在网盘的同一个文件夹里。
-3. 下拉刷新，对想玩的游戏点「转换」：先从网盘下载（转换器要一直开着，断了再点一次会接着下载），下载完照常打包。
+3. 下拉刷新，对想玩的游戏点「转换」：转换时直接从网盘读游戏文件，不下载到本机（转换器要一直开着）；这样做不了时自动改成先下载。
 ''')
     return home
 
@@ -337,7 +337,7 @@ def refresh(docs):
         with open(os.path.join(d, MARK), 'w', encoding='utf-8') as f:
             json.dump({'minatool_pan': 'game', 'path': key, 'files': [{'id': x['id'], 'name': x['name'], 'size': int(x.get('size') or 0)} for x in files]}, f, ensure_ascii=False, indent=1)
         say(f'  {name}：{len(files)} 个文件，{total / 2**30:.2f} GB（网盘：{key}）')
-    say(f'找到 {len(games)} 个游戏。回到转换器下拉刷新，对想要的游戏点「转换」：先下载，再打包')
+    say(f'找到 {len(games)} 个游戏。回到转换器下拉刷新，对想要的游戏点「转换」：直接从云盘边读边转（不下载游戏文件）')
     return 0
 
 
@@ -394,26 +394,221 @@ def _get(d, f, i, n):
 
 
 # ---------------------------------------------------------------- 转换器的入口
-def before_build(nsp_dir):
-    """app.py 在转换前调用。返回：('home', rc) = 这是「网盘」入口，已处理，不打包；('game', 占位文件挪走后的路径) = 已下载好，照常转换；None = 普通游戏"""
+# ---------------------------------------------------------------- 边读边转（不下载）
+SHELLS = '.网盘-空壳.json'   # 这次放的空壳文件（转换完、出错、或下次开始时删掉：空壳里全是 0，不能当成下载好的文件）
+
+
+class Vfs:
+    """给 nxvfs.dylib（nxvfs/nxvfs.c）读云盘文件：只在本机 127.0.0.1 上听，协议和安卓版（mina2 Cloud.Vfs）一样。
+    请求一行 "<相对路径>\t<偏移>\t<长度>\n"，回答 8 字节小端 int64 n（>= 0 后跟 n 字节；< 0 是 -errno）。
+    按 4 MB 的块从云盘取（HTTP Range），顺着往后预读 6 块（6 条连接同时下），最近用过的 48 块留在内存里"""
+    B, KEEP, AHEAD, MAXREQ = 4 << 20, 48, 6, 16 << 20
+
+    def __init__(self):
+        import collections, concurrent.futures, socket, threading
+        self.files = {}; self.cache = collections.OrderedDict(); self.inflight = {}
+        self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0
+        self.pool = concurrent.futures.ThreadPoolExecutor(self.AHEAD, thread_name_prefix='vfs-ahead')
+        self.ss = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.ss.bind(('127.0.0.1', 0)); self.ss.listen(64)
+        self.port = self.ss.getsockname()[1]
+        threading.Thread(target=self._accept, name='vfs-accept', daemon=True).start()
+
+    def add(self, rel, fid, size): self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size)
+
+    def close(self):
+        self.closed = True
+        try: self.ss.close()
+        except OSError: pass
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        with self.lock: self.cache.clear()
+
+    def _accept(self):
+        import threading
+        while not self.closed:
+            try: c, _ = self.ss.accept()
+            except OSError: return
+            threading.Thread(target=self._serve, args=(c,), name='vfs-conn', daemon=True).start()
+
+    def _serve(self, c):
+        import socket, struct
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        f = c.makefile('rb')
+        try:
+            while not self.closed:
+                line = f.readline()
+                if not line: return
+                parts = line.decode('utf-8', 'replace').rstrip('\n').split('\t')
+                src = self.files.get(parts[0]) if len(parts) == 3 else None
+                data = b''
+                if not src: r = -2   # ENOENT
+                else:
+                    off = int(parts[1]); n = max(0, min(int(parts[2]), self.MAXREQ, src[1] - off))
+                    try: data = self._read(parts[0], src, off, n); r = len(data)
+                    except Exception as e:
+                        self.err = self.err or str(e); say(f'[RED] 从云盘读取失败（{parts[0]}）：{e}'); r = -5   # EIO
+                c.sendall(struct.pack('<q', r) + data)
+        except OSError: pass
+        finally:
+            try: c.close()
+            except OSError: pass
+
+    def _read(self, rel, src, off, n):
+        out = bytearray()
+        while len(out) < n:
+            p = off + len(out); bi = p // self.B; b = self._block(rel, src, bi, True)
+            frm = p - bi * self.B; k = min(n - len(out), len(b) - frm)
+            if k <= 0: raise PanError('块大小不对')
+            out += b[frm:frm + k]
+        return bytes(out)
+
+    def _block(self, rel, src, i, demand):
+        import concurrent.futures
+        key = (rel, i)
+        with self.lock:
+            b = self.cache.get(key)
+            if b is not None: self.cache.move_to_end(key)
+        if demand:
+            for j in range(i + 1, i + 1 + self.AHEAD):
+                if j * self.B < src[1]: self._ahead(rel, src, j)
+        if b is not None: return b
+        with self.lock:
+            fut = self.inflight.get(key)
+            mine = fut is None
+            if mine: fut = concurrent.futures.Future(); self.inflight[key] = fut
+        if mine: self._fetch(rel, src, i, fut)
+        return fut.result()
+
+    def _ahead(self, rel, src, j):
+        import concurrent.futures
+        key = (rel, j)
+        with self.lock:
+            if key in self.cache or key in self.inflight: return
+            fut = concurrent.futures.Future(); self.inflight[key] = fut
+        try: self.pool.submit(self._fetch, rel, src, j, fut)
+        except RuntimeError:
+            with self.lock: self.inflight.pop(key, None)
+            fut.set_exception(PanError('已停止'))
+
+    def _fetch(self, rel, src, i, fut):
+        key = (rel, i)
+        try:
+            url, size = src; frm = i * self.B; n = min(self.B, size - frm)
+            for attempt in range(6):
+                if self.closed: raise PanError('已停止')
+                try:
+                    st, body = http().request('GET', url, {'Range': f'bytes={frm}-{frm + n - 1}'}, None, 120.0)
+                    if st == 401: raise PanError('网盘登录过期了：重新登录后再点转换')
+                    if st == 200 and frm == 0 and len(body) == size: body = body[:n]
+                    elif st != 206: raise PanError(f'HTTP {st}')
+                    if len(body) != n: raise PanError(f'这一块没读完（{len(body)} / {n}）')
+                    break
+                except PanError as e:
+                    if '登录' in str(e) or attempt == 5: raise
+                    time.sleep(0.5 * 2 ** attempt)
+            with self.lock:
+                self.cache[key] = body; self.fetched += n
+                while len(self.cache) > self.KEEP: self.cache.popitem(last=False)
+                now = time.time(); show = now - self.last > 5
+                if show: self.last = now
+            if show: say(f'云盘读取：已读 {self.fetched / 2**30:.2f} GB')
+            fut.set_result(body)
+        except BaseException as e:
+            fut.set_exception(e)
+        finally:
+            with self.lock: self.inflight.pop(key, None)
+
+
+_lib = None
+def _nxvfs(bundle):
+    global _lib
+    if _lib is None:
+        import ctypes
+        p = os.path.join(bundle, 'Frameworks', 'nxvfs.dylib')
+        if not os.path.isfile(p): return None
+        _lib = ctypes.CDLL(p)
+        _lib.nxvfs_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]; _lib.nxvfs_start.restype = ctypes.c_int
+        _lib.nxvfs_stop.argtypes = []; _lib.nxvfs_stop.restype = None
+        _lib.nxvfs_stat.argtypes = [ctypes.c_int]; _lib.nxvfs_stat.restype = ctypes.c_long
+    return _lib
+
+
+def _drop_shells(nsp_dir):
+    p = os.path.join(nsp_dir, SHELLS)
+    try: names = json.load(open(p, encoding='utf-8'))
+    except (OSError, ValueError): return
+    for n in names:
+        try: os.remove(os.path.join(nsp_dir, n))
+        except OSError: pass
+    try: os.remove(p)
+    except OSError: pass
+
+
+class Stream:
+    def __init__(self, vfs, lib): self.vfs, self.lib = vfs, lib
+
+
+def stream(nsp_dir, mark, bundle):
+    """不下载：每个还没在本机的云盘文件放一个同样大小的空壳，转换程序读它时从云盘取。做不到时返回 None（改成先下载）"""
+    lib = _nxvfs(bundle) if bundle and sys.platform == 'ios' else None
+    if lib is None: return None
+    todo = [f for f in mark.get('files') or [] if not _done(nsp_dir, f)]
+    if not todo: return None   # 都已经在本机了
+    vfs = Vfs(); names = []
+    try:
+        for f in todo:
+            n = _safe(f['name']); p = os.path.join(nsp_dir, n)
+            for q in (p, p + '.part'):
+                try: os.remove(q)
+                except OSError: pass
+            with open(p, 'wb') as o: o.truncate(f['size'])   # 稀疏文件：不占空间
+            names.append(n); vfs.add(n, f['id'], f['size'])
+            with open(os.path.join(nsp_dir, SHELLS), 'w', encoding='utf-8') as o: json.dump(names, o, ensure_ascii=False)
+        slots = lib.nxvfs_start(bundle.encode(), nsp_dir.encode(), vfs.port)
+        if slots <= 0: raise PanError('没能接管文件读取')
+        f0 = todo[0]; k = min(f0['size'], 65536)   # 自检：从空壳读一段，和直接从云盘取的比一比（对不上就别转换，免得读到一堆 0）
+        if k:
+            with open(os.path.join(nsp_dir, names[0]), 'rb') as o: o.seek(f0['size'] - k); got = o.read(k)
+            st_, want = http().request('GET', f'{BASE}/cloud/api/files/{f0["id"]}/download', {'Range': f'bytes={f0["size"] - k}-{f0["size"] - 1}'}, None, 120.0)
+            if st_ not in (200, 206) or (want[-k:] if st_ == 200 else want) != got: raise PanError('自检没通过：读到的内容和云盘里的不一样')
+        say(f'边读边转：{len(todo)} 个文件（{sum(f["size"] for f in todo) / 2**30:.2f} GB）不下载，转换时直接从云盘读'
+            f'（接管了 {lib.nxvfs_stat(0)} 个程序的 {slots} 处文件读取）')
+        return Stream(vfs, lib)
+    except Exception as e:
+        try: lib.nxvfs_stop()
+        except Exception: pass
+        vfs.close(); _drop_shells(nsp_dir)
+        say(f'边读边转用不了（{e}），改成先下载'); return None
+
+
+def before_build(nsp_dir, bundle=None):
+    """app.py 在转换前调用。返回：('home', rc) = 这是「网盘」入口，已处理，不打包；('game', 占位文件挪走后的路径, 边读边转或 None) = 照常转换；None = 普通游戏"""
     docs = os.path.dirname(os.path.normpath(nsp_dir))
     try: ensure_home(docs)
     except OSError as e: say(f'nxios: 没能建「{HOME}」入口: {e}')
+    _drop_shells(nsp_dir)   # 上次没清掉的空壳
     mark_p = os.path.join(nsp_dir, MARK)
     mark = _read_mark(mark_p)
     if not mark: return None
+    st = None
     try:
         if mark['minatool_pan'] == 'home': return 'home', refresh(docs)
-        download(nsp_dir, mark)
+        login(ensure_home(docs))   # 登录过期时用账号密码重新登录
+        st = stream(nsp_dir, mark, bundle)
+        if st is None: download(nsp_dir, mark)
     except PanError as e:
         say(f'[RED] {e}'); return 'home', 1
     # 转换时把占位挪开（引擎会把它当成坏掉的 NSP）；转换完 app.py 再放回来，让转换器继续列出这个文件夹（它只认 .nsp）
     aside = os.path.join(nsp_dir, '.' + MARK + '.aside')
     os.replace(mark_p, aside)
-    return 'game', aside
+    return 'game', aside, st
 
 
-def after_build(nsp_dir, aside):
+def after_build(nsp_dir, aside, st=None):
+    if st:
+        st.lib.nxvfs_stop(); st.vfs.close()
+        say(f'边读边转：从云盘读了 {st.vfs.fetched / 2**30:.2f} GB（转换程序读了 {st.lib.nxvfs_stat(2)} 次）')
+    _drop_shells(nsp_dir)
     try: os.replace(aside, os.path.join(nsp_dir, MARK))
     except OSError: pass
 

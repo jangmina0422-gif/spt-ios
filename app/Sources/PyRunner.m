@@ -80,7 +80,11 @@ void nxr_run(NSString *bundle, NSString *job, void (^done)(int rc, NSString *err
             PyGILState_STATE g = PyGILState_Ensure();
             // Run the conversion; an exception that escapes (even one raised before any Python module could be imported) is described here in C, frame by frame, and handed to the app
             PyObject *m = PyImport_AddModule("__main__"), *gl = m ? PyModule_GetDict(m) : NULL;
-            PyObject *r = gl ? PyRun_String("import nxios.app\nnxios.app.run()\n", Py_file_input, gl, gl) : NULL;
+            // The job path goes in as a variable: os.environ is a copy made when Python started, so a setenv after that is not seen
+            PyObject *jp = PyUnicode_FromString(job.UTF8String);
+            int ok = gl && jp && PyDict_SetItemString(gl, "_nxapp_job", jp) == 0;
+            Py_XDECREF(jp);
+            PyObject *r = ok ? PyRun_String("import os, nxios.app\nos.environ['NXAPP_JOB'] = _nxapp_job\nnxios.app.run(_nxapp_job)\n", Py_file_input, gl, gl) : NULL;
             if (r) { Py_DECREF(r); rc = 0; }
             else { rc = -1; err = describe_exception(); }
             PyGILState_Release(g);

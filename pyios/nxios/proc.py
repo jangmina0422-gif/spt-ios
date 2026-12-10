@@ -16,6 +16,7 @@ class Proc:
     def __init__(self, argv, env, cwd, out, err):
         self.pid, self.argv, self.env, self.cwd, self.out, self.err = next(_ids), list(argv), dict(env), cwd, out, err
         self.killed = False
+        self.inp = None   # standard input (binary) when the caller gave one (Popen stdin)
         self.atexit = []   # (function, args, kwargs) registered while this process ran (atexit.register)
 
 
@@ -159,9 +160,15 @@ class Popen:
         self._mine = []
         out = self._sink(stdout, parent.out, 'stdout')
         err = out if stderr == subprocess.STDOUT else self._sink(stderr, parent.err, 'stderr')
-        if stdin == subprocess.PIPE:   # nothing here reads its stdin: what is written goes nowhere
-            self.stdin = open(os.devnull, 'w' if self.text_mode else 'wb')
+        inp = None   # the process's standard input, binary, for a handler that reads it (proc.inp): a pipe the caller writes, or the caller's file
+        if stdin == subprocess.PIPE:
+            r, w = os.pipe(); inp = os.fdopen(r, 'rb')
+            self.stdin = os.fdopen(w, 'w' if self.text_mode else 'wb', **({'encoding': self._enc, 'errors': self._err} if self.text_mode else {}))
+        elif stdin is not None and stdin != subprocess.DEVNULL:
+            inp = os.fdopen(os.dup(stdin if isinstance(stdin, int) else stdin.fileno()), 'rb')
         self.proc = Proc(argv, env if env is not None else parent.env, os.fspath(cwd) if cwd else parent.cwd, out, err)
+        self.proc.inp = inp
+        if inp is not None: self._mine.append(inp)
         self.pid, self.returncode = self.proc.pid, None
         self._t = threading.Thread(target=self._main, args=(h,), name=f'nxproc-{self.pid}-{os.path.basename(argv[0])}', daemon=True)
         self._t._nx_proc = self.proc
@@ -207,6 +214,11 @@ class Popen:
 
     def communicate(self, input=None, timeout=None):
         res = {}
+        if self.stdin is not None:   # what the caller gives goes in, then the end of the input
+            try:
+                if input is not None: self.stdin.write(input)
+                self.stdin.close()
+            except (BrokenPipeError, ValueError): pass
         def rd(name, f): res[name] = f.read()
         ts = [threading.Thread(target=rd, args=(n, f)) for n, f in (('out', self.stdout), ('err', self.stderr)) if f is not None]
         for t in ts: t.start()

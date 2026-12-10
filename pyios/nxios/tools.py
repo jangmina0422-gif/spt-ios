@@ -24,11 +24,28 @@ def xcrun(p):
     if a[0] == '--show-sdk-version': _say(p, SDK_VERSION); return 0   # the iOS SDK the host kit was made with (check_ios_sdk only asks that there is one)
     if a[0] == '--show-sdk-build-version': _say(p, 'nxios'); return 0
     if a[0] == '--show-sdk-path': _say(p, SDK_PATH); return 0
+    if a[0] in ('-f', '--find'):   # the path of a tool (dmsh_build.py / ios_metal.py run metal and metallib by path): BIN_DIR's placeholder, which runs the handler below
+        w = _which(a[1]) if len(a) > 1 else None
+        if not w: _err(p, f'xcrun: unable to find utility "{a[1] if len(a) > 1 else ""}"'); return 1
+        _say(p, w); return 0
     t, a = a[0], a[1:]
+    return _tool(p, t, a)
+
+
+@tool('metal', 'metallib')
+def metal_direct(p):   # metal / metallib run by the path xcrun -f gave
+    return _tool(p, os.path.basename(p.argv[0]), p.argv[1:])
+
+
+def _tool(p, t, a):
     if t in ('metal', 'metallib') and a[:1] in (['--version'], ['-v']): _say(p, METAL_VERSION); return 0
     if t == 'metal':
         if '-o' not in a: _err(p, 'nxios metal: no -o'); return 1
         o = a[a.index('-o') + 1]
+        if '-' in a:   # the source on standard input (dmsh_pch.compile: -x metal - -o out.air)
+            if p.inp is None: _err(p, 'nxios metal: - but no standard input'); return 1
+            with open(o, 'wb') as f: shutil.copyfileobj(p.inp, f)
+            return 0
         srcs = [x for i, x in enumerate(a) if x.endswith('.metal') and (i == 0 or a[i - 1] != '-o')]
         if len(srcs) != 1: _err(p, f'nxios metal: one .metal expected, got {srcs}'); return 1
         shutil.copyfile(srcs[0], o); return 0

@@ -11,6 +11,34 @@ RT = None
 REPO = None
 
 
+def _fast_threads():
+    """iOS 默认把 Python 线程当后台任务，调度到省电（小）核上；转换器是前台、用户在等，把每个新线程的 QoS 提到
+    USER_INITIATED，让系统用性能（大）核跑。给线程池（concurrent.futures）的线程和普通 threading.Thread 都加上。"""
+    if sys.platform not in ('ios', 'darwin') or getattr(_fast_threads, 'done', False): return
+    _fast_threads.done = True
+    import ctypes, concurrent.futures as cf, threading
+    try: libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+    except OSError: return
+    QOS_USER_INITIATED = 0x19
+    def bump():
+        try: libc.pthread_set_qos_class_self_np(QOS_USER_INITIATED, 0)
+        except Exception: pass
+    bump()   # 主线程
+    _run = threading.Thread.run
+    def run(self):
+        bump(); _run(self)
+    threading.Thread.run = run
+    orig = cf.ThreadPoolExecutor.__init__
+    def init(self, *a, **k):
+        user = k.get('initializer')
+        def ini(*ia):
+            bump()
+            if user: user(*ia)
+        k['initializer'] = ini; k['initargs'] = k.get('initargs', ())
+        orig(self, *a, **k)
+    cf.ThreadPoolExecutor.__init__ = init
+
+
 def setup(rt, dylibs=None, kit=None, nxcc=None):
     """dylibs: {'nx_extract': fn, 'dmsh_xlate': fn, 'spirv-cross': fn}, each fn(argc, argv, out_fd, err_fd) (ctypes); without one, NXIOS_EXEC_<TOOL> names an executable.
     kit: the host kit folder (default rt/hostkit); nxcc: the path of nxcc.dylib (the compiler the host is built with on the device)"""
@@ -54,6 +82,8 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
     tool_lock.check_tools = check_tools
     os.environ['DMSH_PCH'] = '0'   # dmsh_pch.py: no precompiled Metal header (the "compile" keeps source; nothing to precompile)
     os.environ['DMSH_PROCS'] = '0'   # dmsh_build.py: finish shaders in threads of its own process (its forked workers and their store pipes need processes)
+    os.environ.setdefault('J', str(min(max(os.cpu_count() or 6, 4), 12)))   # 着色器翻译的线程数：按 iPad 的核数（引擎默认写死 8）
+    _fast_threads()   # 工作线程提到「用户发起」优先级，别被 iOS 丢到省电小核上（着色器翻译慢的主因）
     os.environ['DM_ALLOW_OTHER_METAL'] = '1'   # own_compilers.py --check-metal: the "compiler" keeps MSL source (nxios.tools xcrun)
     os.environ.setdefault('TMPDIR', str(RT / 'tmp')); (RT / 'tmp').mkdir(exist_ok=True)
     if os.name == 'nt':   # a Windows test bed: the tools look up Apple's clonefile in the process (ctypes.CDLL(None)), which Windows cannot open; they fall back to a copy without it
@@ -62,6 +92,44 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
         class _NoSymbols:
             def __getattr__(self, n): raise AttributeError(n)
         ctypes.CDLL = lambda name, *a, **k: _NoSymbols() if name is None else real(name, *a, **k)
+
+
+STEP_NAMES = {   # 引擎的步骤名 → 中文（没列的就原样显示）
+    'iOS shaders': 'iOS 着色器', 'shaders': '着色器', 'compiling': '编译着色器', 'translating': '转换着色器',
+    'decompress NSZ': '解压 NSZ', 'decompress XCZ': '解压 XCZ', 'extract': '解包', 'extracting': '解包',
+    'RomFS': '游戏数据', 'pack': '打包', 'packing': '打包', 'sign': '签名', 'IPA': '打包 IPA',
+}
+
+
+def _bar_progress(b):
+    """引擎每发一个进度事件（{"ev":"progress", done, total, eta}），再画一条会就地更新的进度条行（{"ev":"step"}），
+    转换器界面只认 step 行，不显示 done/total，所以着色器编译时看着像卡住"""
+    import json, time
+    orig = b.PROG._json
+    last = [0.0]
+    def _json(obj):
+        orig(obj)
+        try:
+            if obj.get('ev') != 'progress': return
+            done, total = obj.get('done'), obj.get('total')
+            now = time.time()
+            if not done or not total: return
+            if now - last[0] < 1 and obj.get('frac', 0) < 0.999: return
+            last[0] = now
+            name = STEP_NAMES.get(obj.get('name') or '', obj.get('name') or '')
+            step = STEP_NAMES.get(obj.get('step') or '', obj.get('step') or '')
+            what = f'{name} · {step}' if step and step not in name else (name or step or '进度')
+            frac = min(max((done / total), 0.0), 1.0); k = int(frac * 24)
+            unit = obj.get('unit')
+            if unit == 'B': amt = f'{done / 2**30:.2f} / {total / 2**30:.2f} GB'
+            else: amt = f'{done:,} / {total:,}' + (f' {unit}' if unit else '')
+            txt = f'{what}  {"━" * k}{"─" * (24 - k)}  {frac * 100:.0f}%  {amt}'
+            eta = obj.get('eta')
+            if eta and frac < 0.999:
+                txt += f'  还剩约 {int(eta // 60)} 分钟' if eta >= 90 else f'  还剩约 {int(eta)} 秒'
+            print(json.dumps({'ev': 'step', 'step': txt}, ensure_ascii=False), flush=True)
+        except Exception: pass
+    b.PROG._json = _json
 
 
 def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
@@ -86,6 +154,7 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
                         if (v / f).is_file(): (p.parent / 'info' / v.name).mkdir(parents=True, exist_ok=True); shutil.copy2(v / f, p.parent / 'info' / v.name / f)
             rm(p)
         b.game_language, b.rmtree = game_language, rmtree
+        _bar_progress(b)   # 把引擎的进度事件也画成一条会更新的进度条（转换器界面只显示步骤名，不显示 done/total）
     import pack_nup
     from nxios import nupmap
     nupmap.install(pack_nup)   # .nup read straight from the cloud: no mmap of the shell

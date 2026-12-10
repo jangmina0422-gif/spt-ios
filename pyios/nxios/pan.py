@@ -252,6 +252,11 @@ def find_games(limit=3000):
         todo += [(f['id'], (path + '/' if path else '') + f['name']) for f in folders if f.get('id')]
     global LISTING; LISTING = listing
     say(f'网盘里看了 {seen} 个文件夹：{sum(len(g) for _, g in out)} 个游戏文件，{other} 个别的文件（清单见「{HOME}」文件夹里的 网盘文件清单.txt）')
+    for p, fs in OTHER:   # 下载站的 Windows 自解压包（.exe）：iPad 运行不了，要先在电脑上解开
+        for f in fs:
+            if f.get('name', '').lower().endswith('.exe') and int(f.get('size') or 0) >= 1 << 30:
+                say(f'  {p}/{f["name"]}（{int(f["size"]) / 2**30:.2f} GB）：这是 Windows 的自解压安装包（{_sfx_kind(f)}），不是游戏文件本身，'
+                    'iPad 上打不开。请在电脑上用 7-Zip 右键「解压到…」（或双击运行解压），把解出来的 .nup / .nsp / .xci 传回网盘的同一个文件夹，再对「网盘」点一次转换')
     if other:   # 别的文件是什么（Switch 2 游戏可能是别的格式：散文件夹、分卷、压缩包…）
         import collections
         ext, where = collections.Counter(), collections.Counter()
@@ -266,6 +271,17 @@ def find_games(limit=3000):
 
 
 LISTING = []
+
+
+def _sfx_kind(f):
+    """看自解压包开头 8 MB 里是哪种压缩包"""
+    try:
+        st, b = http().request('GET', f'{BASE}/cloud/api/files/{f["id"]}/download', {'Range': 'bytes=0-8388607'}, None, 120.0)
+    except PanError: return '没能读到开头'
+    if st not in (200, 206): return f'没能读到开头，HTTP {st}'
+    for sig, name in ((b'7z\xbc\xaf\x27\x1c', '7z 压缩'), (b'Rar!\x1a\x07', 'RAR 压缩'), (b'PK\x03\x04', 'ZIP 压缩'), (b'Inno Setup', 'Inno Setup 安装程序'), (b'Nullsoft', 'NSIS 安装程序')):
+        if sig in b: return name
+    return '不认识的格式'
 OTHER = []   # [(网盘路径, [不是游戏的文件…])]
 
 

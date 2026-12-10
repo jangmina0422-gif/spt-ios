@@ -241,7 +241,7 @@ def find_games(limit=3000):
         seen += 1
         if seen > limit: say(f'网盘里文件夹太多，只看了前 {limit} 个'); break
         folders, files, _ = browse(fid)
-        games = [f for f in files if f.get('name', '').lower().endswith(GAME_EXTS)]
+        games = [f for f in files if is_game(f)]
         if games: out.append((path or '网盘根目录', games))
         rest = [f for f in files if f not in games]
         if rest: OTHER.append((path or '网盘根目录', rest))
@@ -252,11 +252,6 @@ def find_games(limit=3000):
         todo += [(f['id'], (path + '/' if path else '') + f['name']) for f in folders if f.get('id')]
     global LISTING; LISTING = listing
     say(f'网盘里看了 {seen} 个文件夹：{sum(len(g) for _, g in out)} 个游戏文件，{other} 个别的文件（清单见「{HOME}」文件夹里的 网盘文件清单.txt）')
-    for p, fs in OTHER:   # 下载站的 Windows 自解压包（.exe）：iPad 运行不了，要先在电脑上解开
-        for f in fs:
-            if f.get('name', '').lower().endswith('.exe') and int(f.get('size') or 0) >= 1 << 30:
-                say(f'  {p}/{f["name"]}（{int(f["size"]) / 2**30:.2f} GB）：这是 Windows 的自解压安装包（{_sfx_kind(f)}），不是游戏文件本身，'
-                    'iPad 上打不开。请在电脑上用 7-Zip 右键「解压到…」（或双击运行解压），把解出来的 .nup / .nsp / .xci 传回网盘的同一个文件夹，再对「网盘」点一次转换')
     if other:   # 别的文件是什么（Switch 2 游戏可能是别的格式：散文件夹、分卷、压缩包…）
         import collections
         ext, where = collections.Counter(), collections.Counter()
@@ -273,15 +268,13 @@ def find_games(limit=3000):
 LISTING = []
 
 
-def _sfx_kind(f):
-    """看自解压包开头 8 MB 里是哪种压缩包"""
-    try:
-        st, b = http().request('GET', f'{BASE}/cloud/api/files/{f["id"]}/download', {'Range': 'bytes=0-8388607'}, None, 120.0)
-    except PanError: return '没能读到开头'
-    if st not in (200, 206): return f'没能读到开头，HTTP {st}'
-    for sig, name in ((b'7z\xbc\xaf\x27\x1c', '7z 压缩'), (b'Rar!\x1a\x07', 'RAR 压缩'), (b'PK\x03\x04', 'ZIP 压缩'), (b'Inno Setup', 'Inno Setup 安装程序'), (b'Nullsoft', 'NSIS 安装程序')):
-        if sig in b: return name
-    return '不认识的格式'
+def is_sfx(f):   # 下载站的 Windows 自解压包（游戏压在里面）：转换时在 iPad 上直接解开
+    return f.get('name', '').lower().endswith('.exe') and int(f.get('size') or 0) >= 1 << 30
+
+
+def is_game(f): return f.get('name', '').lower().endswith(GAME_EXTS) or is_sfx(f)
+
+
 OTHER = []   # [(网盘路径, [不是游戏的文件…])]
 
 
@@ -322,7 +315,7 @@ def ensure_home(docs):
         f.write(f'''MinaTool 云盘 → 转换器
 1. 登录（第一次，或者登录过期后）：MinaTool App 云盘页点「网页登录码」，在“文件”App 里把本文件夹里的「登录码.txt」改名成那个码（例如 ABCD-2345.txt）。
    也可以放一个「网盘账号.txt」，内容两行：账号=你的账号  密码=你的密码（明文保存在本机）。
-2. 回到转换器，下拉刷新，对「{HOME}」点「转换」：这一步不打包，只是读网盘。网盘里每个放着游戏文件（nsp/nsz/xci/xcz/nup）的文件夹，
+2. 回到转换器，下拉刷新，对「{HOME}」点「转换」：这一步不打包，只是读网盘。网盘里每个放着游戏文件（nsp/nsz/xci/xcz/nup，或下载站的 .exe 自解压包）的文件夹，
    都会在转换器里出现一个同名文件夹（里面的 {MARK} 是个记录，不是游戏）。一个游戏的本体、更新、DLC 要放在网盘的同一个文件夹里。
 3. 下拉刷新，对想玩的游戏点「转换」：转换时直接从网盘读游戏文件，不下载到本机（转换器要一直开着）；这样做不了时自动改成先下载。
 ''')
@@ -715,6 +708,44 @@ def stream(nsp_dir, mark, bundle):
         say(f'边读边转用不了（{e}），改成先下载'); return None
 
 
+UNPACKED = '.网盘-解压.json'   # {网盘文件 id: [解出来的文件]}
+
+
+class CloudFile:
+    """网盘里的一个文件，按需读（4 MB 一块，往后预读）：给解压用，不下载整个文件"""
+    def __init__(self, f):
+        self.vfs = Vfs(); self.vfs.progress = lambda *a, **k: None
+        self.rel = str(f['id']); self.vfs.add(self.rel, f['id'], int(f['size'])); self.src = self.vfs.files[self.rel]
+    def read_at(self, off, n):
+        n = max(0, min(n, self.src[1] - off))
+        return self.vfs._read(self.rel, self.src, off, n) if n else b''
+    def close(self): self.vfs.close()
+
+
+def unpack_sfx(nsp_dir, f, docs, home):
+    from nxios import unpack
+    rec_p = os.path.join(nsp_dir, UNPACKED)
+    try: rec = json.load(open(rec_p, encoding='utf-8'))
+    except (OSError, ValueError): rec = {}
+    have = rec.get(str(f['id'])) or []
+    if have and all(os.path.isfile(p) for p in have):
+        say(f'{f["name"]}：已经解开过'); return have
+    say(f'解开自解压包 {f["name"]}（{int(f["size"]) / 2**30:.2f} GB）：直接从网盘边读边解，不下载这个 .exe')
+    cf = CloudFile(f)
+    try:
+        out = unpack.unpack(cf, int(f['size']), nsp_dir, unpack.passwords_for(nsp_dir, home, docs), Bar('解压'))
+    except unpack.NeedPassword:
+        raise PanError(f'{f["name"]} 有解压密码，常见的密码都不对：在这个游戏的文件夹（或「{HOME}」文件夹）里放一个「解压密码.txt」，'
+                       '里面写下载站给的密码，再点一次转换')
+    except unpack.UnpackError as e: raise PanError(f'{f["name"]}：{e}')
+    finally: cf.close()
+    rec[str(f['id'])] = out
+    with open(rec_p, 'w', encoding='utf-8') as o: json.dump(rec, o, ensure_ascii=False)
+    games = [os.path.basename(p) for p in out if p.lower().endswith(GAME_EXTS)]
+    say(f'解开了 {len(out)} 个文件' + (f'，游戏文件：{"、".join(games)}' if games else '，里面没有认得的游戏文件（nsp / nsz / xci / xcz / nup）'))
+    return out
+
+
 class _Local(Exception): pass
 
 
@@ -736,9 +767,12 @@ def before_build(nsp_dir, bundle=None):
     try:
         if kind == 'home': return 'home', refresh(docs)
         if kind == 'local': raise _Local
-        login(ensure_home(docs))   # 登录过期时用账号密码重新登录
-        st = stream(nsp_dir, mark, bundle)
-        if st is None: download(nsp_dir, mark)
+        home = ensure_home(docs)
+        login(home)   # 登录过期时用账号密码重新登录
+        for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home)
+        rest = dict(mark, files=[x for x in mark.get('files') or [] if not is_sfx(x)])
+        st = stream(nsp_dir, rest, bundle) if rest['files'] else None
+        if st is None and rest['files']: download(nsp_dir, rest)
     except _Local: pass
     except PanError as e:
         say(f'[RED] {e}'); return 'home', 1
@@ -787,6 +821,12 @@ def cleanup(nsp_dir, result_file=None):
             except OSError: pass
     for f in mark.get('files') or []:
         rm(os.path.join(nsp_dir, _safe(f['name']))); rm(os.path.join(nsp_dir, _safe(f['name']) + '.part'))
+    try:
+        for ps in json.load(open(os.path.join(nsp_dir, UNPACKED), encoding='utf-8')).values():
+            for p in ps:
+                if os.path.abspath(p).startswith(os.path.abspath(nsp_dir) + os.sep): rm(p)
+        rm(os.path.join(nsp_dir, UNPACKED))
+    except (OSError, ValueError): pass
     for n in os.listdir(nsp_dir):
-        if n.endswith('_build') or n.endswith('-work'): rm(os.path.join(nsp_dir, n))
+        if n.endswith('_build') or n.endswith('-work') or n.endswith('.unpacking'): rm(os.path.join(nsp_dir, n))
     say(f'已删掉从网盘下载的游戏文件和工作文件，腾出 {freed / 2**30:.2f} GB（再转换这个游戏会重新下载）')

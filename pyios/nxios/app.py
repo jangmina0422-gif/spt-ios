@@ -59,7 +59,9 @@ def _run(job):
     if pre and pre[0] == 'home': return pre[1]
     pack.SEPARATE = None
     ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
-    try: rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, [str(a) for a in job.get('args') or ()], bool(job.get('lang_fallback'))) or 0
+    from nxios import expt
+    args = expt.apply(job['nsp_dir'], [str(a) for a in job.get('args') or ()], os.path.join(rt, 'tmp'))   # 实验功能.txt
+    try: rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, args, bool(job.get('lang_fallback'))) or 0
     except SystemExit as e: rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     finally:
         if pre: pan.after_build(job['nsp_dir'], pre[1], pre[2])
@@ -69,7 +71,7 @@ def _run(job):
         if pack.SEPARATE:
             try: _separate(job['nsp_dir'], *pack.SEPARATE)
             except Exception as e: print(f'[RED] 没能放出外置游戏数据: {type(e).__name__}: {e}', flush=True); rc = 1
-    if rc == 0 and pre and os.path.isfile(job['out']):   # 网盘的游戏：做好了就删掉下载的游戏文件和工作文件，只留 IPA（和外置数据）
+    if rc == 0 and pre and pre[3] == 'game' and os.path.isfile(job['out']):   # 网盘的游戏：做好了就删掉下载的游戏文件和工作文件，只留 IPA（和外置数据）
         try: pan.cleanup(job['nsp_dir'], job.get('result'))
         except Exception as e: print(f'nxios: 清理下载的文件时出错: {type(e).__name__}: {e}', flush=True)
     return rc

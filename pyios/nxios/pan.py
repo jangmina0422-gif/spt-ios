@@ -292,7 +292,7 @@ def ensure_home(docs):
         f.write(f'''MinaTool 云盘 → 转换器
 1. 登录（第一次，或者登录过期后）：MinaTool App 云盘页点「网页登录码」，在“文件”App 里把本文件夹里的「登录码.txt」改名成那个码（例如 ABCD-2345.txt）。
    也可以放一个「网盘账号.txt」，内容两行：账号=你的账号  密码=你的密码（明文保存在本机）。
-2. 回到转换器，下拉刷新，对「{HOME}」点「转换」：这一步不打包，只是读网盘。网盘里每个放着游戏文件（nsp/nsz/xci/xcz）的文件夹，
+2. 回到转换器，下拉刷新，对「{HOME}」点「转换」：这一步不打包，只是读网盘。网盘里每个放着游戏文件（nsp/nsz/xci/xcz/nup）的文件夹，
    都会在转换器里出现一个同名文件夹（里面的 {MARK} 是个记录，不是游戏）。一个游戏的本体、更新、DLC 要放在网盘的同一个文件夹里。
 3. 下拉刷新，对想玩的游戏点「转换」：转换时直接从网盘读游戏文件，不下载到本机（转换器要一直开着）；这样做不了时自动改成先下载。
 ''')
@@ -328,6 +328,27 @@ def group(games):
     return out
 
 
+def mark_local(docs):
+    """本机的 Switch 2 游戏（文件夹里只有 .nup、没有 .nsp）：转换器列表只认有 .nsp 的文件夹，放一个占位让它列出来（转换时挪开，引擎读 .nup，不用 prod.keys）"""
+    n = 0
+    for name in os.listdir(docs):
+        d = os.path.join(docs, name)
+        if name.startswith('.') or name == HOME or not os.path.isdir(d): continue
+        try: fs = os.listdir(d)
+        except OSError: continue
+        low = [f.lower() for f in fs if not f.startswith('.')]
+        m = os.path.join(d, MARK)
+        if any(f.endswith('.nup') for f in low) and not any(f.endswith('.nsp') for f in low if f != MARK.lower()):
+            if not os.path.exists(m):
+                with open(m, 'w', encoding='utf-8') as f: json.dump({'minatool_pan': 'local', 'note': '这不是游戏：让转换器列出这个 Switch 2（.nup）游戏的占位，转换时会自动挪开'}, f, ensure_ascii=False)
+                n += 1
+        elif (_read_mark(m) or {}).get('minatool_pan') == 'local':   # .nup 拿走了：占位也删掉
+            try: os.remove(m)
+            except OSError: pass
+    if n: say(f'找到 {n} 个本机的 Switch 2（.nup）游戏：回到转换器下拉刷新就能看到')
+    return n
+
+
 def refresh(docs):
     """对「网盘」点转换：登录、找游戏、在转换器文件夹里建占位"""
     home = ensure_home(docs)
@@ -338,7 +359,7 @@ def refresh(docs):
         with open(os.path.join(home, '网盘文件清单.txt'), 'w', encoding='utf-8') as f:
             f.write('网盘里的全部文件夹和文件（标「游戏」的是认得的游戏文件：' + ' '.join(GAME_EXTS) + '）\n\n' + '\n'.join(LISTING) + '\n')
     except OSError: pass
-    if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz）'); return 0
+    if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz / nup）'); return 0
     keys = {k for k, _, _ in games}
     local = {}   # 网盘路径 → 已有的本地文件夹（转换完文件夹可能被改成了游戏名）
     for n in os.listdir(docs):
@@ -638,6 +659,9 @@ def stream(nsp_dir, mark, bundle):
             with open(os.path.join(nsp_dir, names[0]), 'rb') as o: o.seek(f0['size'] - k); got = o.read(k)
             st_, want = http().request('GET', f'{BASE}/cloud/api/files/{f0["id"]}/download', {'Range': f'bytes={f0["size"] - k}-{f0["size"] - 1}'}, None, 120.0)
             if st_ not in (200, 206) or (want[-k:] if st_ == 200 else want) != got: raise PanError('自检没通过：读到的内容和云盘里的不一样')
+        from nxios import nupmap   # 空壳不能 mmap：.nup 改成按需读
+        for n in names:
+            st_ = os.stat(os.path.join(nsp_dir, n)); nupmap.SHELLS.add((st_.st_dev, st_.st_ino))
         say(f'边读边转：{len(todo)} 个文件（{sum(f["size"] for f in todo) / 2**30:.2f} GB）不下载，转换时直接从云盘读'
             f'（接管了 {lib.nxvfs_stat(0)} 个程序的 {slots} 处文件读取）')
         return Stream(vfs, lib)
@@ -648,27 +672,35 @@ def stream(nsp_dir, mark, bundle):
         say(f'边读边转用不了（{e}），改成先下载'); return None
 
 
+class _Local(Exception): pass
+
+
 def before_build(nsp_dir, bundle=None):
     """app.py 在转换前调用。返回：('home', rc) = 这是「网盘」入口，已处理，不打包；('game', 占位文件挪走后的路径, 边读边转或 None) = 照常转换；None = 普通游戏"""
     docs = os.path.dirname(os.path.normpath(nsp_dir))
     try: ensure_home(docs)
     except OSError as e: say(f'nxios: 没能建「{HOME}」入口: {e}')
+    try: mark_local(docs)
+    except OSError as e: say(f'nxios: 没能列出本机的 .nup 游戏: {e}')
     _drop_shells(nsp_dir)   # 上次没清掉的空壳
     mark_p = os.path.join(nsp_dir, MARK)
     mark = _read_mark(mark_p)
     if not mark: return None
     st = None
+    kind = mark['minatool_pan']
     try:
-        if mark['minatool_pan'] == 'home': return 'home', refresh(docs)
+        if kind == 'home': return 'home', refresh(docs)
+        if kind == 'local': raise _Local
         login(ensure_home(docs))   # 登录过期时用账号密码重新登录
         st = stream(nsp_dir, mark, bundle)
         if st is None: download(nsp_dir, mark)
+    except _Local: pass
     except PanError as e:
         say(f'[RED] {e}'); return 'home', 1
     # 转换时把占位挪开（引擎会把它当成坏掉的 NSP）；转换完 app.py 再放回来，让转换器继续列出这个文件夹（它只认 .nsp）
     aside = os.path.join(nsp_dir, '.' + MARK + '.aside')
     os.replace(mark_p, aside)
-    return 'game', aside, st
+    return 'game', aside, st, kind
 
 
 def after_build(nsp_dir, aside, st=None):

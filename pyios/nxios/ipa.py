@@ -86,6 +86,9 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
                         if (v / f).is_file(): (p.parent / 'info' / v.name).mkdir(parents=True, exist_ok=True); shutil.copy2(v / f, p.parent / 'info' / v.name / f)
             rm(p)
         b.game_language, b.rmtree = game_language, rmtree
+    import pack_nup
+    from nxios import nupmap
+    nupmap.install(pack_nup)   # .nup read straight from the cloud: no mmap of the shell
     b._nxios_fallback = lang_fallback
     b.TOOL_PATHS = [str(RT / 'bin')]
     if os.name == 'nt': b.can_clone = lambda d: False   # a Windows test bed: clonefile is Apple's (the iPhone has it)

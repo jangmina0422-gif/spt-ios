@@ -9,6 +9,10 @@ env:
   ZSTD_SHA256: 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
   FFI_VER: 3.8.3
   FFI_SHA256: ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
+  SQLITE_TAR: 2026/sqlite-autoconf-3550000.tar.gz
+  SQLITE_SHA256: 1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8
+  XZ_VER: 5.8.5
+  XZ_SHA256: 7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
   MINOS: '13.0'
 jobs:
   build:
@@ -26,6 +30,8 @@ jobs:
           get python.tar.xz https://www.python.org/ftp/python/$PY_VER/Python-$PY_VER.tar.xz $PY_SHA256
           get zstd.tar.gz https://github.com/meta/zstd/releases/download/v$ZSTD_VER/zstd-$ZSTD_VER.tar.gz $ZSTD_SHA256
           get ffi.tar.gz https://github.com/libffi/libffi/releases/download/v$FFI_VER/libffi-$FFI_VER.tar.gz $FFI_SHA256
+          get sqlite.tar.gz https://sqlite.org/$SQLITE_TAR $SQLITE_SHA256
+          get xz.tar.gz https://github.com/tukaani-project/xz/releases/download/v$XZ_VER/xz-$XZ_VER.tar.gz $XZ_SHA256
           get lz4.tar.gz https://files.pythonhosted.org/packages/source/l/lz4/lz4-4.4.5.tar.gz 5f0b9e53c1e82e88c10d7c180069363980136b9d7a8306c4dca4f760d60c39f0
           get capstone.tar.gz https://files.pythonhosted.org/packages/source/c/capstone/capstone-5.0.9.tar.gz 0429af292ddc604d3c9344696807e281d5e728db029f00e6a4ea9e3bff1aac9e
           get crypto.tar.gz https://files.pythonhosted.org/packages/source/p/pycryptodome/pycryptodome-4.7.0.tar.gz 64bca4827d2cd3aa068645da98195797283b0ff5a1a4171576539bb537ccda55
@@ -39,6 +45,15 @@ jobs:
           cd dl/libffi-$FFI_VER
           ./configure --host=aarch64-apple-ios --prefix=$DEPS --disable-shared --enable-static --disable-docs --disable-multi-os-directory CC="$CC" > /dev/null
           make -j5 install > /dev/null
+          cd ../..
+          # sqlite3（引擎的着色器缓存要用）：官方 amalgamation 直接编成静态库
+          SQ=$(ls -d dl/sqlite-autoconf-*)
+          $CC -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 -c $SQ/sqlite3.c -o $SQ/sqlite3.o && ar rcs $DEPS/lib/libsqlite3.a $SQ/sqlite3.o && cp $SQ/sqlite3.h $SQ/sqlite3ext.h $DEPS/include/
+          # liblzma（引擎解包要用 lzma）
+          cd dl/xz-$XZ_VER
+          ./configure --host=aarch64-apple-ios --prefix=$DEPS --disable-shared --enable-static --disable-xz --disable-xzdec --disable-lzmadec --disable-lzmainfo \
+            --disable-lzma-links --disable-scripts --disable-doc --disable-nls CC="$CC" > /dev/null
+          make -j5 install > /dev/null
           ls $DEPS/lib $DEPS/include
       - name: iPhone 版 CPython
         run: |
@@ -47,14 +62,16 @@ jobs:
           export PATH="$PWD/Apple/iOS/Resources/bin:$PATH"
           ./configure --host=arm64-apple-ios --build=arm64-apple-darwin --with-build-python=$BUILDPY --enable-framework=$PFX \
             PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=/nonexistent \
-            py_cv_module__lzma=n/a py_cv_module__bz2=n/a py_cv_module__sqlite3=n/a py_cv_module__ssl=n/a py_cv_module__hashlib=n/a \
+            py_cv_module__bz2=n/a py_cv_module__ssl=n/a py_cv_module__hashlib=n/a \
             py_cv_module__dbm=n/a py_cv_module__gdbm=n/a py_cv_module__tkinter=n/a py_cv_module_readline=n/a py_cv_module__curses=n/a \
             py_cv_module__curses_panel=n/a py_cv_module__uuid=n/a py_cv_module__decimal=n/a \
             LIBZSTD_CFLAGS="-I$DEPS/include" LIBZSTD_LIBS="-L$DEPS/lib -lzstd" LIBFFI_CFLAGS="-I$DEPS/include" LIBFFI_LIBS="-L$DEPS/lib -lffi" \
+            LIBSQLITE3_CFLAGS="-I$DEPS/include" LIBSQLITE3_LIBS="-L$DEPS/lib -lsqlite3" LIBLZMA_CFLAGS="-I$DEPS/include" LIBLZMA_LIBS="-L$DEPS/lib -llzma" \
             > ../../py-config.log 2>&1 || { tail -40 ../../py-config.log; exit 1; }
           make -j5 > ../../py-build.log 2>&1 || { grep -B3 -A10 -E "error:|Error " ../../py-build.log | head -60; exit 1; }
           make install > ../../py-install.log 2>&1 || { tail -30 ../../py-install.log; exit 1; }
           grep -A30 "following modules" ../../py-build.log | head -30 || true
+          ls $PFX/*/lib-dynload 2>/dev/null | grep -E "_sqlite3|_lzma" || find $PFX -name "_sqlite3*" -o -name "_lzma*" | grep . || { echo "_sqlite3 / _lzma 没编出来"; exit 1; }
           cd $PFX; find . -maxdepth 3 | head -30; du -sh .
       - name: 扩展模块（pycryptodome、lz4、capstone）
         run: |

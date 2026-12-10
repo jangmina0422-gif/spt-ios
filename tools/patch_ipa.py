@@ -6,7 +6,7 @@ import os, sys, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = os.path.join(ROOT, 'pyios')
-SHIPPED = ('nxios', 'nsz', 'zstandard.py', 'enlighten.py')   # what .github/workflows/converter-ios.yml copies into <App>/pyios
+SHIPPED = ('nxios', 'nsz', 'zstandard.py', 'enlighten.py', 'fontTools', 'zbic.py')   # what .github/workflows/converter-ios.yml copies into <App>/pyios
 src, dst = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(src) as zi:
     app = next(n.split('/')[1] for n in zi.namelist() if n.startswith('Payload/') and n.count('/') >= 2)

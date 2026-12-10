@@ -383,7 +383,7 @@ def refresh(docs):
         total = sum(int(f.get('size') or 0) for f in files)
         if os.path.isdir(d):
             have = [n for n in os.listdir(d) if n.lower().endswith(GAME_EXTS) and n != MARK]
-            if have and not _read_mark(os.path.join(d, MARK)):
+            if have and (_read_mark(os.path.join(d, MARK)) or {}).get('minatool_pan') != 'game':   # 自己放的游戏（含本机 .nup 的占位）
                 say(f'  {name}：转换器里已经有这个文件夹和游戏文件，不动它'); continue
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, MARK), 'w', encoding='utf-8') as f:
@@ -707,6 +707,9 @@ def after_build(nsp_dir, aside, st=None):
     if st:
         st.lib.nxvfs_stop(); st.vfs.close()
         say(f'边读边转：从云盘读了 {st.vfs.fetched / 2**30:.2f} GB（转换程序读了 {st.lib.nxvfs_stat(2)} 次）')
+    try:
+        from nxios import nupmap; nupmap.SHELLS.clear()
+    except ImportError: pass
     _drop_shells(nsp_dir)
     try: os.replace(aside, os.path.join(nsp_dir, MARK))
     except OSError: pass

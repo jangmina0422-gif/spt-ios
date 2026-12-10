@@ -42,6 +42,7 @@ def _read(path):
         with open(path, encoding='utf-8-sig', errors='replace') as f:
             for line in f:
                 line = line.strip()
+                line = line.replace('＝', '=')
                 if not line or line.startswith('#') or '=' not in line: continue
                 k, v = line.split('=', 1)
                 out[k.strip()] = v.strip()
@@ -71,7 +72,7 @@ def apply(nsp_dir, args, tmpdir):
     if _on(s, '强制猜配置'): args.append('--provisional'); on.append('强制猜配置')
     if _on(s, '只扫描'): args.append('--survey-only'); on.append('只扫描')
     if _on(s, '放行着色器回退'): args.append('--allow-shader-regressions'); on.append('放行着色器回退')
-    p = s.get('程序编号', '').strip()
+    p = ''.join(c for c in s.get('程序编号', '') if c.isdigit())
     if p.isdigit(): args += ['--program', p]; on.append(f'程序编号 {p}')
     t = s.get('游戏ID', '').strip()
     if len(t) == 16 and all(c in '0123456789abcdefABCDEF' for c in t): args += ['--title-id', t]; on.append(f'游戏ID {t}')
@@ -79,7 +80,7 @@ def apply(nsp_dir, args, tmpdir):
         d = os.path.join(nsp_dir, folder)
         if os.path.isdir(d) and os.listdir(d): args += [opt, d]; on.append(folder)
     env = []
-    fps = s.get('帧率', '').strip()
+    fps = ''.join(c for c in s.get('帧率', '') if c.isdigit())
     if fps in ('0', '30', '60'): env.append(f'DM_FPS_TARGET={fps}'); on.append(f'帧率 {fps}')
     if _on(s, '跟随屏幕刷新'): env.append('DM_PRESENT_INTERVAL=display'); on.append('跟随屏幕刷新')
     if _on(s, '性能浮窗'): env.append('DM_METAL_HUD=1'); on.append('性能浮窗')

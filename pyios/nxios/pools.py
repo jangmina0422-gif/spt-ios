@@ -49,4 +49,7 @@ def install():
     import concurrent.futures.process as cfp; cfp.ProcessPoolExecutor = ProcessPoolExecutor
     import multiprocessing as mp
     mp.Pool = Pool
+    # multiprocessing.get_context('fork').Pool(...) (patch_nso.py in_parallel) and every other context's Pool: the same thread pool
+    import multiprocessing.context as mpc
+    mpc.BaseContext.Pool = lambda self, processes=None, initializer=None, initargs=(), maxtasksperchild=None: Pool(processes, initializer, initargs, maxtasksperchild)
     mp.cpu_count = lambda: os.cpu_count() or 4

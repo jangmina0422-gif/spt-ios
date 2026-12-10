@@ -52,6 +52,7 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
         if note: print('note: iPhone build: translator and SPIRV-Cross from the in-repo source in the app, MSL kept as source (compiled on the device); not the lock\'s tools: ' + '; '.join(note), flush=True)
         return keep
     tool_lock.check_tools = check_tools
+    os.environ['DMSH_PROCS'] = '0'   # dmsh_build.py: finish shaders in threads of its own process (its forked workers and their store pipes need processes)
     os.environ['DM_ALLOW_OTHER_METAL'] = '1'   # own_compilers.py --check-metal: the "compiler" keeps MSL source (nxios.tools xcrun)
     os.environ.setdefault('TMPDIR', str(RT / 'tmp')); (RT / 'tmp').mkdir(exist_ok=True)
     if os.name == 'nt':   # a Windows test bed: the tools look up Apple's clonefile in the process (ctypes.CDLL(None)), which Windows cannot open; they fall back to a copy without it

@@ -105,7 +105,7 @@ def _space(nsp_dir):
         except OSError: continue
         need += b * 3 + b // 2 if n.lower().endswith(('.nsz', '.xcz')) else b
     done = 0
-    for v in glob.glob(os.path.join(nsp_dir, '*_build', 'extract', 'v*')):
+    for v in glob.glob(os.path.join(glob.escape(nsp_dir), '*_build', 'extract', 'v*')):
         if os.path.basename(v)[1:].isdigit() and all(os.path.exists(os.path.join(v, f)) for f in ('extract.key', 'ExeFS/main', 'RomFS.img')):
             for r, _, fs in os.walk(v):
                 for f in fs:
@@ -126,7 +126,7 @@ def _amiibo(nsp_dir, rt):
     import glob, re
     from nxios import amiibo, expt
     if not expt.amiibo_on(nsp_dir): return
-    tids = sorted({m.group(1).upper() for d in glob.glob(os.path.join(nsp_dir, '*_build'))
+    tids = sorted({m.group(1).upper() for d in glob.glob(os.path.join(glob.escape(nsp_dir), '*_build'))
                    for m in [re.match(r'([0-9A-Fa-f]{16})_build$', os.path.basename(d))] if m})
     if not tids: return
     try: n = amiibo.write_for_game(os.path.join(nsp_dir, SEPARATE_DIR), tids, os.path.join(rt, 'cache'))
@@ -186,9 +186,9 @@ def _nacp_name(path):
 def _result(nsp_dir, out):   # what the app needs after a build: the game's name (to rename the folder), its icon (to put in the folder), the game data image (--romfs separate)
     import glob
     vs = []
-    for d in glob.glob(os.path.join(nsp_dir, '*_build')):
+    for d in glob.glob(os.path.join(glob.escape(nsp_dir), '*_build')):
         for sub in ('extract', 'info'):
-            vs += [v for v in glob.glob(os.path.join(d, sub, 'v*')) if os.path.basename(v)[1:].isdigit()]
+            vs += [v for v in glob.glob(os.path.join(glob.escape(d), sub, 'v*')) if os.path.basename(v)[1:].isdigit()]
     vs.sort(key=lambda v: int(os.path.basename(v)[1:]))
     name = icon = ''
     for v in [vs[0]] + vs[::-1] if vs else []:   # the base game's name first (an update keeps it), the newest icon

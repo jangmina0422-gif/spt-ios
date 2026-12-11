@@ -136,7 +136,9 @@ def build(env, sh, args):
     eflags = run(py, f'{dm}/ios/tools/gen_embed.py', *(['--jit', jit] if os.path.isfile(jit) else []), PATCHED, f'{O}/embed.S', *MODS, what='gen_embed')
     app = f'{O}/DmIOS.app'; d = f'{app}/dm'; os.makedirs(d)
     for pat in ('*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.exefs.tsv'):
-        for f in glob.glob(f'{PATCHED}/{pat}'): shutil.copy2(f, d)
+        for f in glob.glob(f'{glob.escape(PATCHED)}/{pat}'): shutil.copy2(f, d)   # escape：游戏文件夹名常带 [v1.1.0] 这种方括号，不转义 glob 会把它当通配符，一个表都复制不到
+    for m in MODS:   # 游戏启动时第一件事就是读 main.fixups.tsv：少了游戏一打开就闪退，在这里就拦下
+        if not os.path.isfile(f'{d}/{m}.fixups.tsv'): raise Fail(f'the rewriter table {m}.fixups.tsv did not reach the app ({d})')
     if os.path.isdir(f'{PATCHED}/cheats'): shutil.copytree(f'{PATCHED}/cheats', f'{d}/cheats')
     for f in ('cheat_trampolines.tsv', 'nro.tsv'):
         if os.path.isfile(f'{PATCHED}/{f}'): shutil.copy2(f'{PATCHED}/{f}', d)

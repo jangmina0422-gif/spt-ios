@@ -707,7 +707,8 @@ class Vfs:
                     if st in (401, 403) and url != api_url: raise PanError(f'下载地址过期（HTTP {st}），换新的')
                     if st == 401: raise PanError('网盘登录过期了：重新登录后再点转换')
                     if st == 200 and frm == 0 and len(body) == size: body = body[:n]
-                    elif st != 206: raise PanError(f'HTTP {st}')
+                    elif st == 404: raise PanError('网盘里找不到这个文件了（HTTP 404：删掉、移走或者重新上传过）：对「网盘」点一下「转换」刷新游戏列表，再转换这个游戏')
+                    elif st != 206: raise PanError(f'网盘读取出错（HTTP {st}）')
                     if len(body) != n: raise PanError(f'这一块没读完（{len(body)} / {n}）')
                     break
                 except PanError as e:
@@ -795,14 +796,56 @@ def stream(nsp_dir, mark, bundle):
 UNPACKED = '.网盘-解压.json'   # {网盘文件 id: [解出来的文件]}
 
 
-def folder_files(path, file_id=None):
-    """网盘里 path 这个文件夹（刷新时记下的路径）里的文件。file_id 不在里面时，再看下一层的子文件夹（一个游戏分几个子文件夹放时）"""
+def _walk(path):
+    """网盘里 path 这个文件夹（刷新时记下的路径，一层层按名字找）的 id；找不到时 None"""
     fid = ''
     if path and path != '网盘根目录':
         for part in path.split('/'):
             folders, _, _ = browse(fid)
             fid = next((x['id'] for x in folders if x.get('name') == part and x.get('id')), None)
-            if fid is None: return []
+            if fid is None: return None
+    return fid
+
+
+def recheck(nsp_dir, mark):
+    """转换前对一下网盘：刷新时记下的文件还在不在。重新上传过的文件编号会变（再按旧编号读，网盘回 404）：
+    按编号找不到就按名字找，找到了改记录接着用；都找不到就说清楚是哪个文件"""
+    path, files = mark.get('path') or '', mark.get('files') or []
+    if not files: return mark
+    try:
+        fid = _walk(path)
+        if fid is not None:
+            folders, now, _ = browse(fid)
+            if not all(any(x.get('id') == f['id'] for x in now) for f in files):   # 一个游戏分几个子文件夹放时，文件在下一层
+                for sub in folders:
+                    if sub.get('id'): now = now + browse(sub['id'])[1]
+    except Exception as e:   # 列不出来（网不好之类）就照旧按记下的编号读，不在这里卡住
+        say(f'（转换前核对网盘文件没成功，照旧接着转：{e}）')
+        return mark
+    if fid is None:
+        raise PanError(f'网盘里找不到这个游戏的文件夹「{path}」了（改名、移走或者删掉了）：对「{HOME}」点一下「转换」刷新游戏列表，再转换这个游戏')
+    by_id = {x.get('id'): x for x in now}
+    out, changed = [], []
+    for f in files:
+        x = by_id.get(f['id'])
+        if x is None:
+            same = [y for y in now if y.get('name') == f['name']]
+            if len(same) > 1: same = [y for y in same if int(y.get('size') or 0) == int(f['size'] or 0)]
+            if len(same) != 1:
+                raise PanError(f'网盘里找不到「{f["name"]}」了（删掉、改名或者移到别的文件夹了）：对「{HOME}」点一下「转换」刷新游戏列表，再转换这个游戏')
+            x = same[0]; changed.append(f['name'])
+        out.append({'id': x['id'], 'name': x.get('name') or f['name'], 'size': int(x.get('size') or f['size'])})
+    if changed:
+        say('网盘里这些文件重新上传过（网盘给了新编号），改用新的：' + '、'.join(changed))
+        mark = dict(mark, files=out)
+        with open(os.path.join(nsp_dir, MARK), 'w', encoding='utf-8') as o: json.dump(mark, o, ensure_ascii=False, indent=1)
+    return mark
+
+
+def folder_files(path, file_id=None):
+    """网盘里 path 这个文件夹（刷新时记下的路径）里的文件。file_id 不在里面时，再看下一层的子文件夹（一个游戏分几个子文件夹放时）"""
+    fid = _walk(path)
+    if fid is None: return []
     folders, files, _ = browse(fid)
     if file_id is None or any(x.get('id') == file_id for x in files): return files
     for sub in folders:
@@ -873,6 +916,7 @@ def before_build(nsp_dir, bundle=None):
         if kind == 'local': raise _Local
         home = ensure_home(docs)
         login(home)   # 登录过期时用账号密码重新登录
+        mark = recheck(nsp_dir, mark)
         for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home, bundle, mark.get('path') or '')
         rest = dict(mark, files=[x for x in mark.get('files') or [] if not is_sfx(x)])
         st = stream(nsp_dir, rest, bundle) if rest['files'] else None

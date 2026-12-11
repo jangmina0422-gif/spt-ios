@@ -19,6 +19,7 @@ RULES = [
     (r'iPad 空间不够|No space left on device|Errno 28|ENOSPC', 'iPad 空间不够', '删掉一些东西腾出空间，再点一次转换会接着做'),
     (r'no such file: \S*keys|prod\.keys', '密钥（prod.keys）有问题', '{line}'),
     (r'缺第 \d+ 卷', '缺分卷', '{line}'),
+    (r'网盘里找不到|HTTP 404', '网盘里找不到这个文件了', '{line}'),
     (r'有解压密码|压缩包有密码', '解压密码不对', '{line}'),
     (r'自解压包|压缩包|解不开', '压缩包解不开', '{line}'),
     (r'登录|登录码', '网盘登录有问题', '{line}'),

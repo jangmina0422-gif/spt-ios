@@ -806,7 +806,7 @@ class CloudFile:
     def close(self): self.vfs.close()
 
 
-def unpack_sfx(nsp_dir, f, docs, home):
+def unpack_sfx(nsp_dir, f, docs, home, bundle=None):
     from nxios import unpack
     rec_p = os.path.join(nsp_dir, UNPACKED)
     try: rec = json.load(open(rec_p, encoding='utf-8'))
@@ -817,7 +817,8 @@ def unpack_sfx(nsp_dir, f, docs, home):
     say(f'解开自解压包 {f["name"]}（{int(f["size"]) / 2**30:.2f} GB）：直接从网盘边读边解，不下载这个 .exe')
     cf = CloudFile(f, os.path.join(nsp_dir, CACHE_DIR))
     try:
-        out = unpack.unpack(cf, int(f['size']), nsp_dir, unpack.passwords_for(nsp_dir, home, docs), Bar('解压'))
+        unrar = os.path.join(bundle, 'Frameworks', 'unrar.dylib') if bundle else os.environ.get('NXIOS_UNRAR')
+        out = unpack.unpack(cf, int(f['size']), nsp_dir, unpack.passwords_for(nsp_dir, home, docs), Bar('解压'), unrar)
     except unpack.NeedPassword:
         raise PanError(f'{f["name"]} 有解压密码，常见的密码都不对：在这个游戏的文件夹（或「{HOME}」文件夹）里放一个「解压密码.txt」，'
                        '里面写下载站给的密码，再点一次转换')
@@ -853,7 +854,7 @@ def before_build(nsp_dir, bundle=None):
         if kind == 'local': raise _Local
         home = ensure_home(docs)
         login(home)   # 登录过期时用账号密码重新登录
-        for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home)
+        for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home, bundle)
         rest = dict(mark, files=[x for x in mark.get('files') or [] if not is_sfx(x)])
         st = stream(nsp_dir, rest, bundle) if rest['files'] else None
         if st is None and rest['files']: download(nsp_dir, rest)

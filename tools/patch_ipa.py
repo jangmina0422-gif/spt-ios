@@ -5,7 +5,8 @@
 # Also syncs the engine (rt/s2/nxnative) with this checkout's upstream/nxnative (spt-ios's local patches included) and gives rt/VERSION a new value when it changed,
 # so the app copies the new engine out of its bundle on the next conversion (nxios.app._prepare_rt).
 # --app ZIP: the converter's own app compiled by Xcode (.github/workflows/app-ios.yml: SPTConvert-app.zip): its files replace the IPA's (executable, Info.plist, Assets.car, ...).
-# Usage: tools/patch_ipa.py <in.ipa> <out.ipa> [--app SPTConvert-app.zip]
+# --unrar ZIP: unrar.dylib (.github/workflows/unrar-ios.yml: unrar-ios.zip, RAR archives in self-extracting .exe) goes to Frameworks/, its license next to it.
+# Usage: tools/patch_ipa.py <in.ipa> <out.ipa> [--app SPTConvert-app.zip] [--unrar unrar-ios.zip]
 import hashlib, os, sys, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +15,8 @@ SHIPPED = ('nxios', 'nsz', 'zstandard.py', 'enlighten.py', 'fontTools')   # what
 args = sys.argv[1:]
 app_zip = None
 if '--app' in args: i = args.index('--app'); app_zip = args[i + 1]; del args[i:i + 2]
+unrar_zip = None
+if '--unrar' in args: i = args.index('--unrar'); unrar_zip = args[i + 1]; del args[i:i + 2]
 src, dst = args[0], args[1]
 ENGINE = os.path.join(ROOT, 'upstream', 'nxnative')
 with zipfile.ZipFile(src) as zi:
@@ -80,6 +83,11 @@ with zipfile.ZipFile(src) as zi:
             rel = n[len(top) + 1:]
             new[f'Payload/{app}/{rel}'] = os.path.join(ad, n)
         print(f'app: {sum(1 for n in az.namelist() if not n.endswith("/"))} file(s) from {os.path.basename(app_zip)}')
+    if unrar_zip:
+        uz = zipfile.ZipFile(unrar_zip); ud = os.path.join(tmp, 'unrar'); uz.extractall(ud)
+        new[f'Payload/{app}/Frameworks/unrar.dylib'] = os.path.join(ud, 'unrar.dylib')
+        new[f'Payload/{app}/Frameworks/unrar-license.txt'] = os.path.join(ud, 'unrar-license.txt')
+        print(f'unrar: {os.path.getsize(os.path.join(ud, "unrar.dylib"))} bytes from {os.path.basename(unrar_zip)}')
     gone = set(eng_gone)
     natives = {k for k in new if not k.startswith(pre)}
     fw = f'Payload/{app}/Frameworks/nxvfs.dylib'

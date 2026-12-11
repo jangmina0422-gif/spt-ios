@@ -2,7 +2,7 @@
 # 压缩包从网盘边读边解（pan.CloudFile），解出来的游戏文件放进游戏文件夹，然后照常转换。
 # 7z：自己读格式（App 里没有 py7zr），解码用 Python 自带的 lzma / zlib；加密（7zAES）用系统的 CommonCrypto（测试时用 OpenSSL）。
 #   支持：Copy、LZMA、LZMA2、BCJ(x86)、Deflate、7zAES，固实 / 非固实，加密的文件列表。不支持：BCJ2、PPMd、BZip2 等不常见的。
-# ZIP：Python 自带的 zipfile。RAR：不支持（要 unrar）。
+# ZIP：Python 自带的 zipfile。RAR：RARLAB 的 UnRAR（Frameworks/unrar.dylib，nxios/rar.py）。
 import hashlib, os, struct, sys, time, zlib
 
 SIG7Z = b'7z\xbc\xaf\x27\x1c'
@@ -29,7 +29,8 @@ def find_archive(f, size):
         sh = head[i:i + 32]
         if len(sh) == 32 and zlib.crc32(sh[12:32]) == struct.unpack_from('<I', sh, 8)[0]: return '7z', i
         i = head.find(SIG7Z, i + 1)
-    if b'Rar!\x1a\x07' in head: return 'RAR', None
+    i = head.find(b'Rar!\x1a\x07')
+    if i >= 0: return 'RAR', i
     tail = f.read_at(max(0, size - (64 << 10)), min(size, 64 << 10))
     if b'PK\x05\x06' in tail: return 'zip', 0
     for sig, name in SIGS:
@@ -490,11 +491,12 @@ def stub_passwords(f, end):
     return (first + near + rest)[:4000]   # 封顶：最坏情况也别试太久
 
 
-def unpack(f, size, dest, passwords, bar=None):
-    """f: 有 read_at(偏移, 长度) 的对象（网盘文件）。解到 dest，返回解出来的文件；游戏文件在子文件夹里的挪到 dest 最上层"""
+def unpack(f, size, dest, passwords, bar=None, unrar=None):
+    """f: 有 read_at(偏移, 长度) 的对象（网盘文件）。解到 dest，返回解出来的文件；游戏文件在子文件夹里的挪到 dest 最上层。
+    unrar：unrar.dylib 的路径（App 的 Frameworks 里），解 RAR 要用"""
     kind, base = find_archive(f, size)
-    if kind in ('7z', 'zip'):
-        cands = stub_passwords(f, base if kind == '7z' else _zip_start(f))
+    if kind in ('7z', 'zip', 'RAR'):
+        cands = stub_passwords(f, _zip_start(f) if kind == 'zip' else base)
         passwords = _Tries(list(passwords) + [p for p in cands if p not in passwords])
     if kind == '7z':
         z = SevenZip(f, base, passwords)
@@ -514,6 +516,11 @@ def unpack(f, size, dest, passwords, bar=None):
         if bar: bar.show(total, total, True)
     elif kind == 'zip':
         out = _unzip(f, size, dest, passwords, bar)
+    elif kind == 'RAR' and unrar and os.path.isfile(unrar):
+        from nxios import rar
+        try: out = rar.extract(unrar, f, size, dest, passwords, bar, say, _space, _safe_join)
+        except rar.NeedPassword as e: raise NeedPassword(str(e))
+        except rar.RarError as e: raise UnpackError(f'RAR 压缩包解不开：{e}')
     else:
         raise UnpackError(f'自解压包里是 {kind}，转换器解不开：请在电脑上解开（7-Zip / WinRAR），把游戏文件传回网盘')
     # 游戏文件在子文件夹里：挪到最上层（转换程序只看游戏文件夹这一层）

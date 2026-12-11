@@ -593,6 +593,7 @@ class Vfs:
         except OSError: pass
 
     def progress(self, force=False):   # 只算转换程序真的在读的文件（例如更新包已经解压过、这次不读，就不算进去）
+        if self.closed: return   # 转换已经结束：还在路上的预读不再画进度
         with self.lock: done = sum(self.got.values()); total = sum(self.files[r][1] for r in self.got)
         if total: self.bar.show(min(done, total), total, force)
 
@@ -712,6 +713,7 @@ class Vfs:
                 except PanError as e:
                     if '登录' in str(e) or attempt == 5: raise
                     time.sleep(0.5 * 2 ** attempt)
+            if self.closed: raise PanError('已停止')   # 转换结束后才到的预读：不写缓存（缓存文件夹已经删了）、不画进度
             self._disk_put(rel, i, body)   # 写进本机缓存文件：再读到这块就不从云盘取了
             with self.lock:
                 self.cache[key] = body; self.fetched += n; self.got[rel] = self.got.get(rel, 0) + n

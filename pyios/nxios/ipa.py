@@ -132,6 +132,29 @@ def _bar_progress(b):
     b.PROG._json = _json
 
 
+KINDS = {'Application': '本体', 'Patch': '更新', 'AddOnContent': 'DLC', 'Delta': '增量更新', 'DataPatch': '数据更新'}
+
+
+def _explain_missing_base(b):
+    """引擎只说 no base game NSP found：把文件夹里每个游戏文件到底是什么（本体 / 更新 / DLC、游戏 ID、版本）用中文说出来"""
+    scan = b.scan_nsps
+    def scan_nsps(nsp_dir, contents_of, want=None):
+        seen = {}
+        def co(paths):
+            r = contents_of(paths); seen.update(r); return r
+        try: return scan(nsp_dir, co, want)
+        except b.BuildError as e:
+            if 'no base game' in str(e):
+                print('[RED] 这个游戏文件夹里没有「本体」（游戏 ID 结尾是 000 的那个文件），只有：', flush=True)
+                for p, m in seen.items():
+                    if isinstance(m, str): what = f'读不出来（{m}）'
+                    else: what = '、'.join(f'{KINDS.get(t, t)}（游戏 ID {i:016X}，版本 v{v}）' for t, i, v in m) or '不是本体、更新或 DLC'
+                    print(f'  {Path(p).name}：{what}', flush=True)
+                print('  更新和 DLC 要和本体一起才能转：把本体放进同一个文件夹（网盘里放进同一个网盘文件夹，再对「网盘」点一次刷新）', flush=True)
+            raise
+    b.scan_nsps = scan_nsps
+
+
 def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
     """lang_fallback: the Windows tool's 不支持时自动换繁体中文，再不行用默认 (a language the game lacks: Traditional Chinese, else English, else the game's first, instead of stopping)"""
     sys.path.insert(0, str(REPO / 'scripts'))
@@ -154,6 +177,7 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
                         if (v / f).is_file(): (p.parent / 'info' / v.name).mkdir(parents=True, exist_ok=True); shutil.copy2(v / f, p.parent / 'info' / v.name / f)
             rm(p)
         b.game_language, b.rmtree = game_language, rmtree
+        _explain_missing_base(b)
         _bar_progress(b)   # 把引擎的进度事件也画成一条会更新的进度条（转换器界面只显示步骤名，不显示 done/total）
     import pack_nup
     from nxios import nupmap

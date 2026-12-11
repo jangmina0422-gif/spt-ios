@@ -396,7 +396,9 @@ final class Model: ObservableObject {
                 add((o["msg"] as? String) ?? "")
             case "app_done":
                 let rc = (o["rc"] as? Int) ?? -1
-                result = rc == 0 ? "完成" : "失败（\(rc)），原因见日志" + (lines.contains { $0.text.contains("Hash") || $0.text.contains("damaged") } ? "；文件有损坏时可打开「允许损坏文件」" : "")
+                if rc == 0 { result = "完成" }
+                else if let why = o["why"] as? String, !why.isEmpty { result = "失败：\(why)" + (why == "缺游戏本体" ? "" : "（不是缺本体）") + "，详细见日志最后一行" }
+                else { result = "失败（\(rc)），原因见日志" + (lines.contains { $0.text.contains("Hash") || $0.text.contains("damaged") } ? "；文件有损坏时可打开「允许损坏文件」" : "") }
             default:
                 if let s = o["msg"] as? String { add(s) } else if let s = o["step"] as? String { step = s }
             }

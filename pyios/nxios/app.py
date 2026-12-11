@@ -205,7 +205,18 @@ def run(path=None):
     from nxios import proc
     proc.ROOT.out = proc.ROOT.err = log   # the emulated processes' root: what the pipeline prints (once nxios.proc is installed)
     if not isinstance(sys.stdout, proc._Stream): sys.stdout = sys.stderr = log   # before that (the first run)
+    try: start = os.path.getsize(job['log'])
+    except OSError: start = 0
     try: rc = _run(job)
     except BaseException: traceback.print_exc(file=log); rc = 99
-    print(json.dumps({'ev': 'app_done', 'rc': rc}), file=log, flush=True)
+    done = {'ev': 'app_done', 'rc': rc}
+    if rc:   # 失败：最后用一句话说清楚原因（缺本体，还是别的）
+        try:
+            from nxios import why
+            log.flush()
+            with open(job['log'], encoding='utf-8', errors='replace') as f: f.seek(start); text = f.read()
+            done['why'], line = why.explain(text, rc)
+            print(f'[RED] {line}', file=log, flush=True)
+        except Exception as e: print(f'nxios: 没能总结失败原因: {type(e).__name__}: {e}', file=log, flush=True)
+    print(json.dumps(done, ensure_ascii=False), file=log, flush=True)
     return rc

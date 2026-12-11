@@ -37,15 +37,18 @@ class _Keepalive:
     def start(self):
         C = self.C
         sess = self._msg(self._cls('AVAudioSession'), 'sharedInstance')
-        # setCategory:error:  AVAudioSessionCategoryPlayback，并允许混音（不打断别的 App 的声音）
-        self._msg(sess, 'setCategory:error:', self._nsstr('AVAudioSessionCategoryPlayback'), None, argtypes=(C.c_void_p, C.c_void_p))
+        # setCategory:withOptions:error:  playback + 和别的 App 混音（不打断音乐）。音量不设 0：iOS 一旦判定「没在真的放声音」就会收回后台音频、挂起 App（上一版的 bug）
+        AVAudioSessionCategoryOptionMixWithOthers = 0x1
+        ok = self._msg(sess, 'setCategory:withOptions:error:', self._nsstr('AVAudioSessionCategoryPlayback'), AVAudioSessionCategoryOptionMixWithOthers, None,
+                       restype=C.c_bool, argtypes=(C.c_void_p, C.c_ulong, C.c_void_p))
+        if not ok: self._msg(sess, 'setCategory:error:', self._nsstr('AVAudioSessionCategoryPlayback'), None, argtypes=(C.c_void_p, C.c_void_p))
         self._msg(sess, 'setActive:error:', True, None, restype=C.c_bool, argtypes=(C.c_bool, C.c_void_p))
         url = self._msg(self._cls('NSURL'), 'fileURLWithPath:', self._nsstr(_silent_wav()), argtypes=(C.c_void_p,))
         player = self._msg(self._cls('AVAudioPlayer'), 'alloc')
         player = self._msg(player, 'initWithContentsOfURL:error:', url, None, argtypes=(C.c_void_p, C.c_void_p))
         if not player: raise RuntimeError('AVAudioPlayer 建不出来')
+        self._msg(player, 'retain')   # 别被回收
         self._msg(player, 'setNumberOfLoops:', -1, argtypes=(C.c_long,))   # 一直循环
-        self._msg(player, 'setVolume:', C.c_float(0.0), argtypes=(C.c_float,))
         self._msg(player, 'prepareToPlay', restype=C.c_bool)
         if not self._msg(player, 'play', restype=C.c_bool): raise RuntimeError('播放不了')
         self.player = player

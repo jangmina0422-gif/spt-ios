@@ -61,6 +61,7 @@ def _run(job):
     args = []
     try:   # 占位一定要放回来、云盘读取一定要停（准备时出错也一样），不然这个游戏会从列表里消失
         ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
+        _space(job['nsp_dir'])
         from nxios import expt
         args = expt.apply(job['nsp_dir'], [str(a) for a in job.get('args') or ()], os.path.join(rt, 'tmp'))   # 实验功能.txt
         rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, args, bool(job.get('lang_fallback'))) or 0
@@ -76,6 +77,7 @@ def _run(job):
         if pack.SEPARATE:
             try: _separate(job['nsp_dir'], *pack.SEPARATE)
             except Exception as e: print(f'[RED] 没能放出外置游戏数据: {type(e).__name__}: {e}', flush=True); rc = 1
+    if rc == 0 and '--survey-only' not in args: _amiibo(job['nsp_dir'], rt)
     if rc == 0 and pre and pre[3] == 'game' and os.path.isfile(job['out']):   # 网盘的游戏：做好了就删掉下载的游戏文件和工作文件，只留 IPA（和外置数据）
         try: pan.cleanup(job['nsp_dir'], job.get('result'))
         except Exception as e: print(f'nxios: 清理下载的文件时出错: {type(e).__name__}: {e}', flush=True)
@@ -83,6 +85,54 @@ def _run(job):
 
 
 SEPARATE_DIR = '拷进游戏App的文件'
+
+
+GAME_EXTS = ('.nsp', '.nsz', '.xci', '.xcz', '.nup')
+
+
+def _space(nsp_dir):
+    """转换前的空间检查（同电脑版 BuildSpace）：至少要有游戏文件那么大的空间，.nsz / .xcz 解压时按 3.5 倍算；同一个文件只算一次
+    （电脑版 v1.5.4 的修复：一个 .nup 同时是本体、更新、DLC）；上次已经解包好的版本不用再占空间。只是提醒，不拦着"""
+    import glob
+    seen, need = set(), 0
+    for n in os.listdir(nsp_dir):
+        p = os.path.join(nsp_dir, n)
+        if n.startswith('.') or not n.lower().endswith(GAME_EXTS) or not os.path.isfile(p): continue
+        key = os.path.realpath(p)
+        if key in seen: continue
+        seen.add(key)
+        try: b = os.path.getsize(p)
+        except OSError: continue
+        need += b * 3 + b // 2 if n.lower().endswith(('.nsz', '.xcz')) else b
+    done = 0
+    for v in glob.glob(os.path.join(nsp_dir, '*_build', 'extract', 'v*')):
+        if os.path.basename(v)[1:].isdigit() and all(os.path.exists(os.path.join(v, f)) for f in ('extract.key', 'ExeFS/main', 'RomFS.img')):
+            for r, _, fs in os.walk(v):
+                for f in fs:
+                    try: done += os.path.getsize(os.path.join(r, f))
+                    except OSError: pass
+    need = max(need - done, 0)
+    try: st = os.statvfs(nsp_dir); free = st.f_bavail * st.f_frsize
+    except OSError: return
+    gb = lambda x: f'{x / 2**30:.1f} GB'
+    if need and free < need:
+        print(f'[RED] 空间可能不够：这个游戏至少要 {gb(need)}，iPad 只剩 {gb(free)}（这是最少的估计）。转换会照常开始；中途空间用完会停下，'
+              f'腾出空间后再点转换会接着做', flush=True)
+    elif need: print(f'nxios: 空间检查：至少要 {gb(need)}，iPad 还有 {gb(free)}', flush=True)
+
+
+def _amiibo(nsp_dir, rt):
+    """电脑版的虚拟 Amiibo 库：这个游戏能用的 amiibo 生成到「拷进游戏App的文件/amiibo」（实验功能.txt 里 虚拟amiibo=关 就不做）"""
+    import glob, re
+    from nxios import amiibo, expt
+    if not expt.amiibo_on(nsp_dir): return
+    tids = sorted({m.group(1).upper() for d in glob.glob(os.path.join(nsp_dir, '*_build'))
+                   for m in [re.match(r'([0-9A-Fa-f]{16})_build$', os.path.basename(d))] if m})
+    if not tids: return
+    try: n = amiibo.write_for_game(os.path.join(nsp_dir, SEPARATE_DIR), tids, os.path.join(rt, 'cache'))
+    except Exception as e: print(f'nxios: 没能生成虚拟 amiibo（{type(e).__name__}: {e}），不影响游戏', flush=True); return
+    if n: print(f'虚拟 amiibo：这个游戏能用的 {n} 个已放到「{SEPARATE_DIR}/amiibo」，和别的文件一起拷进游戏 App 的文件夹；游戏内菜单 → Amiibo 点一个就是扫描', flush=True)
+    else: print('虚拟 amiibo：这个游戏没有能用的 amiibo', flush=True)
 
 
 def _place(src, dst):   # a hard link (no extra space; the build folder is on the same disk), else a copy

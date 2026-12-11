@@ -33,6 +33,8 @@ TEMPLATE = '''实验功能（改成「开」就打开，改完回转换器直接
 
 # —— 自动 ——
 # 游戏文件夹里有「金手指」文件夹（Atmosphère 格式的 <BID>.txt）就打进游戏；有「exefs补丁」文件夹（IPS 补丁）也打进游戏。
+# 虚拟amiibo：转换完把这个游戏能用的 amiibo 生成到「拷进游戏App的文件/amiibo」（同电脑版的虚拟 Amiibo 库；要联网，资料缓存 7 天）
+虚拟amiibo=开
 '''
 
 
@@ -63,6 +65,11 @@ def settings(nsp_dir):
 
 
 def _on(s, k): return s.get(k, '').strip().lower() in ON
+
+
+def amiibo_on(nsp_dir):   # 默认开：以前生成的实验功能.txt 里没有这一行
+    v = settings(nsp_dir).get('虚拟amiibo', '').strip().lower()
+    return not v or v in ON
 
 
 def apply(nsp_dir, args, tmpdir):

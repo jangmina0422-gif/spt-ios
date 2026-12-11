@@ -65,6 +65,21 @@ with zipfile.ZipFile(src) as zi:
     have = {n for n in zi.namelist() if n.startswith(rtpre) and not n.endswith('/')}
     eng_changed = [n for n in eng if n not in have or open(eng[n], 'rb').read() != zi.read(n)]
     eng_gone = sorted(have - set(eng))
+    # the iPhone builds the host from the kit's prebuilt objects and these dm sources (nxios.host.check_sources): every dm file the kit was built with must be the same,
+    # and so must the shader chain version, which the converter writes into dm/gfx/nvn/dmsh_chain.h when the tools it is made of changed (dmsh_chain.py FILES)
+    kit = __import__('json').loads(zi.read(f'Payload/{app}/hostkit/build.json'))
+    bad = []
+    for rel, sha in kit['dm_files'].items():
+        if rel in set(kit.get('game') or ()): continue
+        try: h = hashlib.sha256(open(os.path.join(ENGINE, 'dm', rel), 'rb').read()).hexdigest()[:16]
+        except OSError: h = 'missing'
+        if h != sha: bad.append(f'{rel} ({h} / kit {sha})')
+    import re, subprocess
+    chain = subprocess.run([sys.executable, os.path.join(ENGINE, 'dm/gfx/tools/dmsh_chain.py')], capture_output=True, text=True).stdout.split()
+    head = re.search(r'#define DMSH_CHAIN "(.*)"', open(os.path.join(ENGINE, 'dm/gfx/nvn/dmsh_chain.h')).read())
+    if not chain or not head or chain[-1] != head.group(1):
+        bad.append(f'the shader chain version is {chain[-1] if chain else "?"}, dmsh_chain.h holds {head.group(1) if head else "none"}: a chain file changed (dmsh_chain.py FILES)')
+    if bad: sys.exit('patch_ipa: the engine no longer matches the host kit, the iPhone would stop at the app build: ' + '; '.join(bad[:5]))
     if eng_changed or eng_gone:
         h = hashlib.sha256()
         for n in sorted(eng): h.update(n.encode() + b'\0' + hashlib.sha256(open(eng[n], 'rb').read()).digest())

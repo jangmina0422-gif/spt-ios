@@ -70,7 +70,8 @@ edit('dm/gfx/nvn/nvn_mtl.m', '''        c.writeMask = (m & 1 ? MTLColorWriteMask
         // Integer targets''')
 # spt-ios: Unity games whose stripped serialized files have a Shader type hash no bundle lends a tree to and KNOWN_TREES does not list (Crayon Shin-chan The Storm Called!
 # Flaming Kasukabe Runner!): the split's second pass reads them with the type tree of the Unity version in the file (tools/local/unity_trees.json, written by
-# tools/gen_unity_trees.py from UnityPy's type tree package; each of the 14 layouts in KNOWN_TREES is the same node for node), each object read to its exact end
+# tools/gen_unity_trees.py from UnityPy's type tree package; each of the 14 layouts in KNOWN_TREES is the same node for node), each object read to its exact end.
+# Only unityfs.py changes: shader_split.py is one of the shader chain version's files (dmsh_chain.py FILES), and a new chain version no longer matches the host kit
 for f in ('unity_trees.json', 'unity_trees.LICENSE'): shutil.copy2(os.path.join(HERE, f), os.path.join(DST, 'dm/gfx/tools', f))
 edit('dm/gfx/tools/unityfs.py', '''import lzma, os, struct, sys
 ''',
@@ -100,7 +101,10 @@ _KNOWN = {}
 # spt-ios: the release type trees of Shader and ComputeShader for every Unity version from 3.4 to 6000.7 (unity_trees.json, written by the spt-ios repository's
 # tools/gen_unity_trees.py from UnityPy's lzma.tpk, MIT). In the split's second pass a stripped file whose type hash neither a bundle nor KNOWN_TREES has takes the tree
 # of the Unity version written in the file; every object must then read to its exact end, or the file is left to the old red line (Crayon Shin-chan
-# The Storm Called! Flaming Kasukabe Runner!: only the built-in shaders in Data/Resources, no bundle, a hash KNOWN_TREES did not have)
+# The Storm Called! Flaming Kasukabe Runner!: only the built-in shaders in Data/Resources, no bundle, a hash KNOWN_TREES did not have).
+# shader_split.py is left as it is: it is one of the files the shader chain version is made of (dmsh_chain.py FILES), which the iPhone's prebuilt host kit is compiled
+# with, so a change there stops every build ("宿主工具包和 dm 源码不是同一版本: gfx/nvn/dmsh_chain.h"). The second pass is told by its trees instead: only there does
+# trees hold every KNOWN_TREES hash (shader_split.py gives them all before it scans the deferred files again), which no single game's files do
 _VT, _VNODES, _VROOTS, _VSAID = None, {}, set(), set()
 def _version_key(ver):
     m = re.match(r'(\d+)\.(\d+)\.(\d+)([abcfpx])(\d+)', ver or '')
@@ -135,13 +139,15 @@ _KNOWN = {}
 ''')
 edit('dm/gfx/tools/unityfs.py', '''def serialized_objects(d, common, want=None, trees=None):
 ''',
-     '''def serialized_objects(d, common, want=None, trees=None, by_version=False):
+     '''def serialized_objects(d, common, want=None, trees=None, by_version=None):
 ''')
 edit('dm/gfx/tools/unityfs.py', '''    trees = {(class ID, type hash): type tree}: files with type trees record theirs, files without (the game's own data.unity3d and so on) borrow one of the same class and hash -- the same hash means the same layout"""
     le, doff, tlist, objs = _tables(d, common, want, trees)
 ''',
      '''    trees = {(class ID, type hash): type tree}: files with type trees record theirs, files without (the game's own data.unity3d and so on) borrow one of the same class and hash -- the same hash means the same layout.
-    by_version (spt-ios): a class of a file without type trees that trees has no tree for takes the one of the file's Unity version (version_tree), each object read to its exact end"""
+    by_version (spt-ios): a class of a file without type trees that trees has no tree for takes the one of the file's Unity version (version_tree), each object read to its exact end;
+    None: in the split's second pass (trees holds every KNOWN_TREES hash)"""
+    if by_version is None: by_version = trees is not None and all(k in trees for k in KNOWN_TREES)
     le, doff, tlist, objs, ver = _tables(d, common, want, trees, by_version)
 ''')
 edit('dm/gfx/tools/unityfs.py', '''        if root is None: raise NoTree(f'class {cid} (type hash {h.hex()}) has no type tree available')
@@ -187,33 +193,6 @@ edit('dm/gfx/tools/unityfs.py', '''        elif trees is not None: root = trees.
 edit('dm/gfx/tools/unityfs.py', '''    return le, doff, tlist, objs
 ''',
      '''    return le, doff, tlist, objs, uver
-''')
-edit('dm/gfx/tools/shader_split.py', '''        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_COMPUTE_SHADER}, trees):
-''',
-     '''        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_COMPUTE_SHADER}, trees, by_version=bool(TREES)):   # spt-ios: second pass, the file's Unity version
-''')
-edit('dm/gfx/tools/shader_split.py', '''        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_SHADER}, trees):
-''',
-     '''        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_SHADER}, trees, by_version=bool(TREES)):   # spt-ios: second pass, the file's Unity version
-''')
-edit('dm/gfx/tools/shader_split.py', '''    def __init__(self, args, trees):
-''',
-     '''    def __init__(self, args, trees, why=''):
-''')
-edit('dm/gfx/tools/shader_split.py', '''        self.trees = trees
-
-''',
-     '''        self.trees = trees
-        self.why = why   # spt-ios: the NoTree reason (type hash, Unity version), for the red line
-
-''')
-edit('dm/gfx/tools/shader_split.py', '''        except unityfs.NoTree: return rel, {}, set(), DeferredUnity(args, trees)
-''',
-     '''        except unityfs.NoTree as e: return rel, {}, set(), DeferredUnity(args, trees, str(e))
-''')
-edit('dm/gfx/tools/shader_split.py', '''            if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
-''',
-     '''            if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow' + (f' ({extra.why})' if extra.why else ''))
 ''')
 
 print('local patches applied')

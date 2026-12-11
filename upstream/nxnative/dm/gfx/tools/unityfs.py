@@ -415,7 +415,10 @@ def tree_from_layout(root, layout):
 # spt-ios: the release type trees of Shader and ComputeShader for every Unity version from 3.4 to 6000.7 (unity_trees.json, written by the spt-ios repository's
 # tools/gen_unity_trees.py from UnityPy's lzma.tpk, MIT). In the split's second pass a stripped file whose type hash neither a bundle nor KNOWN_TREES has takes the tree
 # of the Unity version written in the file; every object must then read to its exact end, or the file is left to the old red line (Crayon Shin-chan
-# The Storm Called! Flaming Kasukabe Runner!: only the built-in shaders in Data/Resources, no bundle, a hash KNOWN_TREES did not have)
+# The Storm Called! Flaming Kasukabe Runner!: only the built-in shaders in Data/Resources, no bundle, a hash KNOWN_TREES did not have).
+# shader_split.py is left as it is: it is one of the files the shader chain version is made of (dmsh_chain.py FILES), which the iPhone's prebuilt host kit is compiled
+# with, so a change there stops every build ("宿主工具包和 dm 源码不是同一版本: gfx/nvn/dmsh_chain.h"). The second pass is told by its trees instead: only there does
+# trees hold every KNOWN_TREES hash (shader_split.py gives them all before it scans the deferred files again), which no single game's files do
 _VT, _VNODES, _VROOTS, _VSAID = None, {}, set(), set()
 def _version_key(ver):
     m = re.match(r'(\d+)\.(\d+)\.(\d+)([abcfpx])(\d+)', ver or '')
@@ -451,10 +454,12 @@ def known_tree(cid, h):
     if (cid, h) not in _KNOWN: _KNOWN[cid, h] = tree_from_layout(*KNOWN_TREES[cid, h])
     return _KNOWN[cid, h]
 
-def serialized_objects(d, common, want=None, trees=None, by_version=False):
+def serialized_objects(d, common, want=None, trees=None, by_version=None):
     """serialized file → yields (class ID, path ID, object dict); want = only decode these class IDs.
     trees = {(class ID, type hash): type tree}: files with type trees record theirs, files without (the game's own data.unity3d and so on) borrow one of the same class and hash -- the same hash means the same layout.
-    by_version (spt-ios): a class of a file without type trees that trees has no tree for takes the one of the file's Unity version (version_tree), each object read to its exact end"""
+    by_version (spt-ios): a class of a file without type trees that trees has no tree for takes the one of the file's Unity version (version_tree), each object read to its exact end;
+    None: in the split's second pass (trees holds every KNOWN_TREES hash)"""
+    if by_version is None: by_version = trees is not None and all(k in trees for k in KNOWN_TREES)
     le, doff, tlist, objs, ver = _tables(d, common, want, trees, by_version)
     for pid, start, size, ti in objs:
         cid, h, root = tlist[ti]

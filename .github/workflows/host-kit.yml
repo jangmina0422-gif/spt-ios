@@ -27,7 +27,8 @@ jobs:
           python3 -m venv fv && fv/bin/pip install -q fonttools
           mkdir -p kit/font && fv/bin/python upstream/nxnative/dm/tools/make_ext_font.py kit/font/nintendo_ext.ttf
           ls -la kit/font
-      - name: 上传
+      - name: 上传（只在私有仓库：工具包里有 iPhone SDK 的文件和取自苹果系统字体的字母，许可不允许公开分发）
+        if: github.event.repository.private
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

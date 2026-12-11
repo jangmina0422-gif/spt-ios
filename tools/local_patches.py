@@ -45,4 +45,27 @@ edit('dm/ios/Sources/DmGamepad.m', '''    _swapFace = NO;
     memset(_hidden, 0, sizeof _hidden);''', '''    _swapFace = NO;
     memset(_hidden, 0, sizeof _hidden);
     dm_touch_hide_env(_hidden);   // spt-ios: Reset goes back to the converter's default''')
+# spt-ios: RGB9E5Float colour attachments take only an all-or-nothing write mask
+edit('dm/gfx/nvn/nvn_mtl.m', '''static id<MTLRenderPipelineState> dev_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
+    if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);''', '''// spt-ios: an RGB9E5Float colour attachment takes only an all-or-nothing write mask: Metal asserts on any other ("the pixelformat MTLPixelFormatRGB9E5Float for this render target
+// requires MTLColorWriteMaskAll or MTLColorWriteMaskNone", an A14's pipeline prewarm of 04008E001F098000 with a red-only mask, the R32_UI view's mask on the base format).
+// The format has no alpha: a mask with any colour channel becomes All, one without becomes None. Every classic compile goes through here (dev_rps, dev_mps), and pso_desc's own masks too
+static MTLColorWriteMask wmask_fit(MTLPixelFormat pf, MTLColorWriteMask m) {
+    if (pf != MTLPixelFormatRGB9E5Float || m == MTLColorWriteMaskAll || m == MTLColorWriteMaskNone || m == MTLColorWriteMaskUnspecialized) return m;
+    return (m & (MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+}
+static void wmask_fit_all(MTLRenderPipelineColorAttachmentDescriptorArray *a) {
+    for (NSUInteger i = 0; i < 8; i++) { MTLRenderPipelineColorAttachmentDescriptor *c = a[i]; MTLColorWriteMask m = wmask_fit(c.pixelFormat, c.writeMask); if (m != c.writeMask) c.writeMask = m; }
+}
+static id<MTLRenderPipelineState> dev_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
+    if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);
+    wmask_fit_all(d.colorAttachments);''')
+edit('dm/gfx/nvn/nvn_mtl.m', '''    if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
+    plain_compile_begin();''', '''    if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
+    wmask_fit_all(d.colorAttachments);   // spt-ios
+    plain_compile_begin();''')
+edit('dm/gfx/nvn/nvn_mtl.m', '''        c.writeMask = (m & 1 ? MTLColorWriteMaskRed : 0) | (m & 2 ? MTLColorWriteMaskGreen : 0) | (m & 4 ? MTLColorWriteMaskBlue : 0) | (m & 8 ? MTLColorWriteMaskAlpha : 0);
+        // Integer targets''', '''        c.writeMask = (m & 1 ? MTLColorWriteMaskRed : 0) | (m & 2 ? MTLColorWriteMaskGreen : 0) | (m & 4 ? MTLColorWriteMaskBlue : 0) | (m & 8 ? MTLColorWriteMaskAlpha : 0);
+        c.writeMask = wmask_fit(c.pixelFormat, c.writeMask);   // spt-ios: RGB9E5 takes All or None (wmask_fit); the Metal 4 descriptors copy this
+        // Integer targets''')
 print('local patches applied')

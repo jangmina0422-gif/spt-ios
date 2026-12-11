@@ -143,8 +143,19 @@ static id<MTLComputePipelineState> dev_cps(id<MTLFunction> f, NSError **out) {
     if (!f) return missing_pipeline_function(@"compute", out);
     plain_compile_begin(); NSError *e = nil; id ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; return compile_done(ps, e, out);
 }
+// spt-ios: an RGB9E5Float colour attachment takes only an all-or-nothing write mask: Metal asserts on any other ("the pixelformat MTLPixelFormatRGB9E5Float for this render target
+// requires MTLColorWriteMaskAll or MTLColorWriteMaskNone", an A14's pipeline prewarm of 04008E001F098000 with a red-only mask, the R32_UI view's mask on the base format).
+// The format has no alpha: a mask with any colour channel becomes All, one without becomes None. Every classic compile goes through here (dev_rps, dev_mps), and pso_desc's own masks too
+static MTLColorWriteMask wmask_fit(MTLPixelFormat pf, MTLColorWriteMask m) {
+    if (pf != MTLPixelFormatRGB9E5Float || m == MTLColorWriteMaskAll || m == MTLColorWriteMaskNone || m == MTLColorWriteMaskUnspecialized) return m;
+    return (m & (MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+}
+static void wmask_fit_all(MTLRenderPipelineColorAttachmentDescriptorArray *a) {
+    for (NSUInteger i = 0; i < 8; i++) { MTLRenderPipelineColorAttachmentDescriptor *c = a[i]; MTLColorWriteMask m = wmask_fit(c.pixelFormat, c.writeMask); if (m != c.writeMask) c.writeMask = m; }
+}
 static id<MTLRenderPipelineState> dev_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
     if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);
+    wmask_fit_all(d.colorAttachments);
     plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; return compile_done(ps, e, out);
 }
 static id<MTLRenderPipelineState> dev_mps(MTLMeshRenderPipelineDescriptor *d, NSError **out) {
@@ -152,6 +163,7 @@ static id<MTLRenderPipelineState> dev_mps(MTLMeshRenderPipelineDescriptor *d, NS
     // Return a normal build failure if a required function could not be loaded or compiled.
     if (!d.meshFunction) return missing_pipeline_function(@"mesh", out);
     if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
+    wmask_fit_all(d.colorAttachments);   // spt-ios
     plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; return compile_done(ps, e, out);
 }
 static id<MTLFunction> dev_fn(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **out) {
@@ -15246,6 +15258,7 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
         // (the translator stores only the mapped ones). Lichii traced a NaN band above Ocarina of Time's horizon to this; its agl_common depth pass maps output 2's R only
         else if (fs && fs->rf.omap_known && !fsfn && l != 0xff) m &= fs->rf.omap >> (4 * l) & 0xf;
         c.writeMask = (m & 1 ? MTLColorWriteMaskRed : 0) | (m & 2 ? MTLColorWriteMaskGreen : 0) | (m & 4 ? MTLColorWriteMaskBlue : 0) | (m & 8 ? MTLColorWriteMaskAlpha : 0);
+        c.writeMask = wmask_fit(c.pixelFormat, c.writeMask);   // spt-ios: RGB9E5 takes All or None (wmask_fit); the Metal 4 descriptors copy this
         // Integer targets: no blending. Maxwell ignores the blend enable on them; Metal refuses the pipeline (an assertion even without the API validation layer): Luigi's Mansion 3's integer G-buffer (PR #105)
         if (!k->logic && l != 0xff && k->blend_en >> l & 1 && !unwritten && !pf_int_kind(c.pixelFormat)) {   // a logic operation takes the place of blending (lop_key)
             blend_st bl = adv_blend(k->blend[l]);

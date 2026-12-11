@@ -4,10 +4,16 @@
 #   · threads inherit the process of the thread that created them, so a script's worker threads write to its pipes and read its environment.
 # What a real process has and this does not: its own sys.modules (a module imported by two scripts is one object), its own working directory (os.chdir is global: scripts here use
 # absolute paths), os._exit (would end the app), and kill (a thread cannot be stopped: terminate / kill only mark the process).
-import builtins, collections.abc, errno, io, itertools, os, re, runpy, shlex, subprocess, sys, threading, time, traceback
+# Process groups: an emulated process is in its creator's group, or leads its own with start_new_session (proc_group.py: patch_nso.py's rewrites); os.killpg / os.kill /
+# os.getpgid answer for the emulated ones from LIVE. Their numbers start above iOS's largest pid (99999), so they never name a real process: with numbers from 20000,
+# proc_group asked the system about group 20029, found another app's (EPERM: "still there") and failed the rewrite as if patch_nso.py had left a process running.
+import builtins, collections.abc, errno, io, itertools, os, re, runpy, shlex, signal, subprocess, sys, threading, time, traceback
 
 _tls = threading.local()
-_ids = itertools.count(20000)
+BASE = 900000   # above every real pid (iOS: at most 99999)
+_ids = itertools.count(BASE)
+LIVE = {}   # pid → Proc of the emulated processes still running
+_live_lock = threading.Lock()
 REAL_POPEN = subprocess.Popen
 PY_NAME = re.compile(r'python(3(\.\d+)?t?)?(\.exe)?$')
 
@@ -16,6 +22,7 @@ class Proc:
     def __init__(self, argv, env, cwd, out, err):
         self.pid, self.argv, self.env, self.cwd, self.out, self.err = next(_ids), list(argv), dict(env), cwd, out, err
         self.killed = False
+        self.pgid = None   # its process group (Popen sets it); None: the app's own
         self.inp = None   # standard input (binary) when the caller gave one (Popen stdin)
         self.atexit = []   # (function, args, kwargs) registered while this process ran (atexit.register)
 
@@ -168,11 +175,16 @@ class Popen:
             inp = os.fdopen(os.dup(stdin if isinstance(stdin, int) else stdin.fileno()), 'rb')
         self.proc = Proc(argv, env if env is not None else parent.env, os.fspath(cwd) if cwd else parent.cwd, out, err)
         self.proc.inp = inp
+        self.proc.pgid = self.proc.pid if start_new_session else parent.pgid   # its own group, or its creator's (None: the app's)
         if inp is not None: self._mine.append(inp)
         self.pid, self.returncode = self.proc.pid, None
         self._t = threading.Thread(target=self._main, args=(h,), name=f'nxproc-{self.pid}-{os.path.basename(argv[0])}', daemon=True)
         self._t._nx_proc = self.proc
-        self._t.start()
+        with _live_lock: LIVE[self.proc.pid] = self.proc
+        try: self._t.start()
+        except BaseException:
+            with _live_lock: LIVE.pop(self.proc.pid, None)
+            raise
 
     def _sink(self, spec, inherit, attr):
         if spec is None: return inherit
@@ -203,6 +215,7 @@ class Popen:
         for s in self._mine:
             try: s.flush(); s.close()
             except Exception: pass
+        with _live_lock: LIVE.pop(self.proc.pid, None)   # out of its group before poll() sees it end (the thread is still alive until this returns)
         self.returncode = 0 if rc is None else int(rc)
 
     def poll(self): return None if self._t.is_alive() else self.returncode
@@ -242,6 +255,43 @@ class Popen:
     def __del__(self): pass
 
 
+def emulated(pid): return isinstance(pid, int) and pid >= BASE
+
+
+def _ends(sig): return sig not in (0, signal.SIGSTOP, signal.SIGCONT, signal.SIGTSTP)   # pause / resume (proc_group) and the existence check change nothing
+
+
+def _no_such():
+    return ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+
+
+def _killpg(pgid, sig):
+    if not emulated(pgid): return _real_killpg(pgid, sig)
+    with _live_lock: ms = [p for p in LIVE.values() if p.pgid == pgid]
+    if not ms: raise _no_such()
+    if _ends(sig):
+        for p in ms: p.killed = True   # a thread cannot be stopped: marked, as terminate / kill do
+
+
+def _kill(pid, sig):
+    if not emulated(pid): return _real_kill(pid, sig)
+    with _live_lock: p = LIVE.get(pid)
+    if p is None: raise _no_such()
+    if _ends(sig): p.killed = True
+
+
+def _getpgid(pid):
+    if not emulated(pid):
+        if pid == 0 and current().pgid is not None: return current().pgid
+        return _real_getpgid(pid)
+    with _live_lock: p = LIVE.get(pid)
+    if p is None: raise _no_such()
+    return p.pgid if p.pgid is not None else _real_getpgid(0)
+
+
+_real_killpg, _real_kill, _real_getpgid = os.killpg, os.kill, os.getpgid
+
+
 def _which(cmd, mode=os.F_OK | os.X_OK, path=None):
     n = os.path.basename(str(cmd))
     if BIN_DIR and (n in TOOLS or PY_NAME.match(n)):
@@ -279,6 +329,7 @@ def install(bin_dir=None):
     sys.__class__ = _Sys
     os.environ = _Environ()
     subprocess.Popen = Popen
+    os.killpg, os.kill, os.getpgid = _killpg, _kill, _getpgid   # the emulated processes' groups (header)
     # atexit: a script's handlers run when its process (thread) ends; the app's own stay with Python's atexit
     import atexit
     _reg, _unreg = atexit.register, atexit.unregister

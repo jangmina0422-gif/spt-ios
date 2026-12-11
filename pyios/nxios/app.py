@@ -44,6 +44,13 @@ def _check_modules():   # the modules the engine's check imports, with the real 
 
 
 def _run(job):
+    from nxios import bg
+    if bg.start(): print('nxios: 已开启后台继续（转换时切到后台也会继续，会一直占用一点电）', flush=True)
+    try: return _run_inner(job)
+    finally: bg.stop()
+
+
+def _run_inner(job):
     bundle, rt = job['bundle'], job['rt']
     print(f'nxios: converter {_stamp()}', flush=True)
     os.makedirs(rt, exist_ok=True)

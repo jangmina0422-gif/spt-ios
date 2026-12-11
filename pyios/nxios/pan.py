@@ -504,6 +504,7 @@ def _get(d, f, i, n):
 # ---------------------------------------------------------------- 转换器的入口
 # ---------------------------------------------------------------- 边读边转（不下载）
 SHELLS = '.网盘-空壳.json'   # 这次放的空壳文件（转换完、出错、或下次开始时删掉：空壳里全是 0，不能当成下载好的文件）
+CACHE_DIR = '.网盘-缓存'      # 边读边转时的本机缓存（每块从云盘取到后写在这，再读同一段就读本机；转换完、出错、下次开始时删掉）
 
 
 class Vfs:
@@ -512,17 +513,44 @@ class Vfs:
     按 4 MB 的块从云盘取（HTTP Range），顺着往后预读 6 块（6 条连接同时下），最近用过的 48 块留在内存里"""
     B, KEEP, AHEAD, MAXREQ = 4 << 20, 40, 12, 16 << 20
 
-    def __init__(self):
+    def __init__(self, cache_dir=None):
         import collections, concurrent.futures, socket, threading
         self.files = {}; self.cache = collections.OrderedDict(); self.inflight = {}
         self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.urls = {}; self.got = {}; self.bar = Bar('云盘读取')
+        self.cache_dir = cache_dir; self.disk = {}; self.cfd = {}; self.dlock = threading.Lock()   # 每块取到后写进本机缓存文件，再读同一段就读磁盘，不再重复从云盘取
+        if cache_dir: os.makedirs(cache_dir, exist_ok=True)
         self.pool = concurrent.futures.ThreadPoolExecutor(self.AHEAD, thread_name_prefix='vfs-ahead')
         self.ss = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.ss.bind(('127.0.0.1', 0)); self.ss.listen(64)
         self.port = self.ss.getsockname()[1]
         threading.Thread(target=self._accept, name='vfs-accept', daemon=True).start()
 
-    def add(self, rel, fid, size): self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size)
+    def add(self, rel, fid, size):
+        self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size)
+        if self.cache_dir:
+            self.disk[rel] = bytearray((size + self.B - 1) // self.B)   # 每块一个标志：这块是不是已经在本机缓存文件里
+
+    def _cache_fd(self, rel):
+        with self.dlock:
+            fd = self.cfd.get(rel)
+            if fd is None:
+                p = os.path.join(self.cache_dir, re.sub(r'[^A-Za-z0-9._-]', '_', rel) + '.bin')
+                fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600); self.cfd[rel] = fd
+            return fd
+
+    def _disk_get(self, rel, src, i):   # 这块在本机缓存文件里就读出来，否则 None
+        if not self.cache_dir or not self.disk.get(rel) or not self.disk[rel][i]: return None
+        n = min(self.B, src[1] - i * self.B)
+        try:
+            b = os.pread(self._cache_fd(rel), n, i * self.B)
+            return b if len(b) == n else None
+        except OSError: return None
+
+    def _disk_put(self, rel, i, body):
+        if not self.cache_dir: return
+        try:
+            os.pwrite(self._cache_fd(rel), body, i * self.B); self.disk[rel][i] = 1
+        except OSError: pass
 
     def progress(self, force=False):   # 只算转换程序真的在读的文件（例如更新包已经解压过、这次不读，就不算进去）
         with self.lock: done = sum(self.got.values()); total = sum(self.files[r][1] for r in self.got)
@@ -546,6 +574,11 @@ class Vfs:
         except OSError: pass
         self.pool.shutdown(wait=False, cancel_futures=True)
         with self.lock: self.cache.clear()
+        with self.dlock:
+            for fd in self.cfd.values():
+                try: os.close(fd)
+                except OSError: pass
+            self.cfd.clear()
 
     def _accept(self):
         import threading
@@ -592,6 +625,12 @@ class Vfs:
         with self.lock:
             b = self.cache.get(key)
             if b is not None: self.cache.move_to_end(key)
+        if b is None:   # 不在内存里，看本机缓存文件里有没有（取过一次就不再从云盘取）
+            b = self._disk_get(rel, src, i)
+            if b is not None:
+                with self.lock:
+                    self.cache[key] = b
+                    while len(self.cache) > self.KEEP: self.cache.popitem(last=False)
         if demand:
             for j in range(i + 1, i + 1 + self.AHEAD):
                 if j * self.B < src[1]: self._ahead(rel, src, j)
@@ -606,6 +645,7 @@ class Vfs:
     def _ahead(self, rel, src, j):
         import concurrent.futures
         key = (rel, j)
+        if self.cache_dir and self.disk.get(rel) and self.disk[rel][j]: return   # 已经在本机缓存文件里，不用预读
         with self.lock:
             if key in self.cache or key in self.inflight: return
             fut = concurrent.futures.Future(); self.inflight[key] = fut
@@ -632,6 +672,7 @@ class Vfs:
                 except PanError as e:
                     if '登录' in str(e) or attempt == 5: raise
                     time.sleep(0.5 * 2 ** attempt)
+            self._disk_put(rel, i, body)   # 写进本机缓存文件：再读到这块就不从云盘取了
             with self.lock:
                 self.cache[key] = body; self.fetched += n; self.got[rel] = self.got.get(rel, 0) + n
                 while len(self.cache) > self.KEEP: self.cache.popitem(last=False)
@@ -658,6 +699,7 @@ def _nxvfs(bundle):
 
 
 def _drop_shells(nsp_dir):
+    shutil.rmtree(os.path.join(nsp_dir, CACHE_DIR), ignore_errors=True)   # 本机缓存
     p = os.path.join(nsp_dir, SHELLS)
     try: names = json.load(open(p, encoding='utf-8'))
     except (OSError, ValueError): return
@@ -678,7 +720,7 @@ def stream(nsp_dir, mark, bundle):
     if lib is None: return None
     todo = [f for f in mark.get('files') or [] if not _done(nsp_dir, f)]
     if not todo: return None   # 都已经在本机了
-    vfs = Vfs(); names = []
+    vfs = Vfs(os.path.join(nsp_dir, CACHE_DIR)); names = []
     try:
         for f in todo:
             n = _safe(f['name']); p = os.path.join(nsp_dir, n)
@@ -713,8 +755,8 @@ UNPACKED = '.网盘-解压.json'   # {网盘文件 id: [解出来的文件]}
 
 class CloudFile:
     """网盘里的一个文件，按需读（4 MB 一块，往后预读）：给解压用，不下载整个文件"""
-    def __init__(self, f):
-        self.vfs = Vfs(); self.vfs.progress = lambda *a, **k: None
+    def __init__(self, f, cache_dir=None):
+        self.vfs = Vfs(cache_dir); self.vfs.progress = lambda *a, **k: None
         self.rel = str(f['id']); self.vfs.add(self.rel, f['id'], int(f['size'])); self.src = self.vfs.files[self.rel]
     def read_at(self, off, n):
         n = max(0, min(n, self.src[1] - off))
@@ -731,7 +773,7 @@ def unpack_sfx(nsp_dir, f, docs, home):
     if have and all(os.path.isfile(p) for p in have):
         say(f'{f["name"]}：已经解开过'); return have
     say(f'解开自解压包 {f["name"]}（{int(f["size"]) / 2**30:.2f} GB）：直接从网盘边读边解，不下载这个 .exe')
-    cf = CloudFile(f)
+    cf = CloudFile(f, os.path.join(nsp_dir, CACHE_DIR))
     try:
         out = unpack.unpack(cf, int(f['size']), nsp_dir, unpack.passwords_for(nsp_dir, home, docs), Bar('解压'))
     except unpack.NeedPassword:

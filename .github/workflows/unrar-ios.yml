@@ -1,0 +1,37 @@
+# unrar.dylib for the converter (pyios/nxios/rar.py: RAR archives inside download sites' self-extracting .exe): RARLAB's UnRAR source,
+# checked against its SHA-256, with unrar/spt_unrar.cpp (archives read through the converter's callback, from the cloud). unrar/build.sh.
+# Compiled by Xcode on a GitHub Mac; the output (unrar.dylib and UnRAR's license, nothing of Apple's) goes to the build-unrar release,
+# and tools/patch_ipa.py --unrar puts it into the IPA's Frameworks/.
+name: unrar-ios
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/**']
+    paths: ['unrar/**', 'pyios/nxios/rar.py', 'tests/test_rar.py', '.github/workflows/unrar-ios.yml']
+permissions:
+  contents: write
+jobs:
+  unrar:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 26
+        run: X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version
+      - name: iPhone 版
+        run: |
+          sh unrar/build.sh ios out/unrar.dylib
+          file out/unrar.dylib; otool -l out/unrar.dylib | grep -A4 LC_BUILD_VERSION; otool -L out/unrar.dylib
+          nm -gU out/unrar.dylib | grep -E ' _(RAR|spt_)'
+      - name: Mac 版测试（同一份源码，用 RARLAB 的 rar 做测试压缩包）
+        run: |
+          sh unrar/build.sh host test/libunrar.dylib
+          curl -sSfL -o rar.tgz https://www.rarlab.com/rar/rarmacos-arm-723.tar.gz && tar -xzf rar.tgz
+          if [ -f tests/test_rar.py ]; then UNRAR_LIB=$PWD/test/libunrar.dylib RAR_BIN=$PWD/rar/rar python3 tests/test_rar.py; fi
+      - name: 上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out && zip -q ../unrar-ios.zip unrar.dylib unrar-license.txt && cd .. && ls -la unrar-ios.zip
+          gh release view build-unrar >/dev/null 2>&1 || gh release create build-unrar --prerelease --title "unrar (iOS arm64)" --notes "RARLAB UnRAR 7.3.2 + unrar/spt_unrar.cpp; tools/patch_ipa.py --unrar" || true
+          gh release upload build-unrar unrar-ios.zip --clobber

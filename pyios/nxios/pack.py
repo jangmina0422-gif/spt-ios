@@ -167,6 +167,10 @@ def build(env, sh, args):
     if env.get('DM_ENV_FILE'):
         shutil.copy2(env['DM_ENV_FILE'], f'{d}/env.txt')
         t('env: ' + ' '.join(l for l in _read(env['DM_ENV_FILE']).splitlines() if not l.startswith('#')))
+    stamp = (_read(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'STAMP')).split() or [''])[0]
+    if stamp:   # 游戏日志开头会有「boot: env SPT_CONVERTER=…」：一眼看出装着的游戏是哪个转换器做的（不是新做的就是没重装）
+        with open(f'{d}/env.txt', 'a', encoding='utf-8') as f: f.write(f'\n# 做这个游戏的转换器版本\nSPT_CONVERTER={stamp}\n')
+        t(f'converter stamp in the game: SPT_CONVERTER={stamp}')
     fd = os.path.join(KIT, 'font')
     if env.get('STD_FONT'): t('STD_FONT: the iPhone build packs the kit\'s shared fonts (made in the cloud from Arial Unicode); STD_FONT is not used')
     shutil.copytree(fd, f'{d}/font')

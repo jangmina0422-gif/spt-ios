@@ -5160,7 +5160,7 @@ def unity_compute(x, base, trees):
     import unityfs
     out = []
     try:
-        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_COMPUTE_SHADER}, trees):
+        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_COMPUTE_SHADER}, trees, by_version=bool(TREES)):   # spt-ios: second pass, the file's Unity version
             for v in o['variants']:
                 # Unity's GraphicsDeviceType: Switch = 22, Switch2 = 29. An asset can also carry another renderer's code.
                 if v['targetRenderer'] not in (22, 29): continue
@@ -5221,7 +5221,7 @@ def unity_shaders(d, label, out, trees):
     sers = unityfs.bundle_files(d) if d[:8] == unityfs.UNITYFS else [('', d)]
     for node, x in sers:
         if not unityfs.is_serialized(x): continue
-        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_SHADER}, trees):
+        for cid, pid, o in unityfs.serialized_objects(x, COMMON, {unityfs.CLASS_SHADER}, trees, by_version=bool(TREES)):   # spt-ios: second pass, the file's Unity version
             name = o['m_ParsedForm']['m_Name'] if 'm_ParsedForm' in o else o.get('m_Name', '?')
             stages = unity_stages(o)
             legacy = {}
@@ -5889,9 +5889,10 @@ def unreadable_why(e, name):
 class DeferredUnity:
     """Unity scan inputs to retry after collecting type trees from other files."""
 
-    def __init__(self, args, trees):
+    def __init__(self, args, trees, why=''):
         self.args = args
         self.trees = trees
+        self.why = why   # spt-ios: the NoTree reason (type hash, Unity version), for the red line
 
 def scan_file(args):
     """→ (relative path, {key: …}, pairs, extra); extra = Unity type trees, a DeferredUnity scan, or ('unreadable', first reason, files left out).
@@ -6789,7 +6790,7 @@ def scan_file_in(args):
     if (asset := unity_asset(d)) is not None:
         import unityfs
         try: pairs = unity_shaders(asset, '/' + rel, found, trees if not TREES else dict(TREES))
-        except unityfs.NoTree: return rel, {}, set(), DeferredUnity(args, trees)
+        except unityfs.NoTree as e: return rel, {}, set(), DeferredUnity(args, trees, str(e))
         return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'cover') for a, b in pairs}, trees
     elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and d[:4] != b'NARC' and d[:4] != b'NDVE' and not roulibr_table(d) and not nvn_loose_spans(d) and not (d[:4] == b'SARC' and (b'Yaz0' in d or ZSTD_MAGIC in d or CTL_MAGIC in d)) and b'\x91\x68\x86\x19' not in d and MGFX not in d and NEEDLE not in d and bytes(d[:8]) not in PACX4_ROOTS and d[:8] != SUMO_MUX and SUMO_NX not in d and NVNSH not in d and d[:12] != ANVIL_CODE and NSGZ not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 or zstd members, or control sections in members no test above names (Tears of the Kingdom Switch 2 Edition's Rouleau archive: an NDSR pack and a bare roulibr network file, the movie's 13 shaders); a NARC packed ones (cra.undo)
     else:
@@ -7146,7 +7147,7 @@ def main():
         for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
         with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok)) as ex: again = list(ex.map(scan_file, defer))
         for rel, uniq, pr, extra in again:
-            if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
+            if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow' + (f' ({extra.why})' if extra.why else ''))
         results += again
     bad = [extra for *_, extra in results if isinstance(extra, tuple)]
     if bad: print(f'[RED] {sum(e[2] for e in bad)} file(s) could not be read, their shaders are left out (first: {bad[0][1]})', flush=True)   # build_ipa_from_nsp.py reads this line

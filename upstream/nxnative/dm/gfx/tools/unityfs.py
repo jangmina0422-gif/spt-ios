@@ -12,7 +12,7 @@
 #   · TextAsset (class 49): name and bytes (text_assets), for games that keep whole GLSLC outputs of their own in one (FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition, Unity 2018.4)
 #   The pre-2019.3 layouts were found by armyja on Cuphead (Unity 2017.4.9f1, serialized format 17), GitHub pull request #2
 # Only depends on lz4 (the same package shader_split uses for NSOs)
-import lzma, os, struct, sys
+import json, lzma, os, re, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from decomp import lz4_block
 
@@ -96,7 +96,7 @@ class Node:
     def __init__(s, t, n, z, f): s.type, s.name, s.size, s.flags, s.kids = t, n, z, f, []
 
 class Reader:
-    def __init__(s, d, le): s.d, s.p, s.e = d, 0, '<' if le else '>'
+    def __init__(s, d, le): s.d, s.p, s.e, s.strict = d, 0, '<' if le else '>', False   # strict: a length past the object's end is an error (version_tree layouts)
     def u(s, fmt):
         v = struct.unpack_from(s.e + fmt, s.d, s.p); s.p += struct.calcsize(s.e + fmt); return v[0] if len(v) == 1 else v
     def align(s): s.p = (s.p + 3) & ~3
@@ -109,12 +109,15 @@ def _read(r, n):
     if n.type in PRIM and not n.kids:
         v = r.u(PRIM[n.type])
     elif n.type == 'string':
-        ln = r.u('i'); v = r.d[r.p:r.p + ln]; r.p += ln
+        ln = r.u('i')
+        if r.strict and not 0 <= ln <= len(r.d) - r.p: raise NoTree(f'a string of {ln} bytes past the object\'s end')
+        v = r.d[r.p:r.p + ln]; r.p += ln
         try: v = v.decode('utf-8')
         except UnicodeDecodeError: pass
         if n.kids and n.kids[0].flags & 0x4000: r.align()
     elif n.kids and n.kids[0].type == 'Array':
         arr = n.kids[0]; cnt = r.u('i'); el = arr.kids[1]
+        if r.strict and not 0 <= cnt <= len(r.d) - r.p: raise NoTree(f'an array of {cnt} elements past the object\'s end')
         if el.type in ('UInt8', 'char', 'SInt8') and not el.kids: v = r.d[r.p:r.p + cnt]; r.p += cnt
         elif el.type in PRIM and not el.kids:
             f = PRIM[el.type]; w = struct.calcsize(f); v = list(struct.unpack_from(r.e + f * cnt, r.d, r.p)); r.p += w * cnt
@@ -409,28 +412,71 @@ def tree_from_layout(root, layout):
         return n
     return node(root, 'Base')
 
+# spt-ios: the release type trees of Shader and ComputeShader for every Unity version from 3.4 to 6000.7 (unity_trees.json, written by the spt-ios repository's
+# tools/gen_unity_trees.py from UnityPy's lzma.tpk, MIT). In the split's second pass a stripped file whose type hash neither a bundle nor KNOWN_TREES has takes the tree
+# of the Unity version written in the file; every object must then read to its exact end, or the file is left to the old red line (Crayon Shin-chan
+# The Storm Called! Flaming Kasukabe Runner!: only the built-in shaders in Data/Resources, no bundle, a hash KNOWN_TREES did not have)
+_VT, _VNODES, _VROOTS, _VSAID = None, {}, set(), set()
+def _version_key(ver):
+    m = re.match(r'(\d+)\.(\d+)\.(\d+)([abcfpx])(\d+)', ver or '')
+    return m and (int(m[1]), int(m[2]), int(m[3]), 'abcfpx'.index(m[4]), int(m[5]))
+
+def version_tree(cid, ver):
+    """→ (the Unity version its layout starts at, root Node) of class cid's release type tree for the Unity version string ver ("2021.3.21f1"), or None"""
+    global _VT
+    k = _version_key(ver)
+    if not k: return None
+    if _VT is None:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'unity_trees.json'), encoding='utf-8') as f: _VT = json.load(f)
+        except OSError: _VT = {'classes': {}}
+    best = None
+    for v, root in _VT['classes'].get(str(cid), []):
+        if tuple(v) <= k: best = (v, root)
+        else: break
+    if best is None or best[1] is None: return None
+    v, root = best
+    strings, nodes = _VT['strings'], _VT['nodes']
+    def build(i):
+        if i not in _VNODES:
+            t, n, flags, kids = nodes[i]
+            nd = Node(strings[t], strings[n], -1, flags); nd.kids = [build(c) for c in kids]
+            _VNODES[i] = nd
+        return _VNODES[i]
+    node = build(root); _VROOTS.add(id(node))
+    return f'{v[0]}.{v[1]}.{v[2]}{"abcfpx"[v[3]]}{v[4]}', node
+
 _KNOWN = {}
 def known_tree(cid, h):
     if (cid, h) not in _KNOWN: _KNOWN[cid, h] = tree_from_layout(*KNOWN_TREES[cid, h])
     return _KNOWN[cid, h]
 
-def serialized_objects(d, common, want=None, trees=None):
+def serialized_objects(d, common, want=None, trees=None, by_version=False):
     """serialized file → yields (class ID, path ID, object dict); want = only decode these class IDs.
-    trees = {(class ID, type hash): type tree}: files with type trees record theirs, files without (the game's own data.unity3d and so on) borrow one of the same class and hash -- the same hash means the same layout"""
-    le, doff, tlist, objs = _tables(d, common, want, trees)
+    trees = {(class ID, type hash): type tree}: files with type trees record theirs, files without (the game's own data.unity3d and so on) borrow one of the same class and hash -- the same hash means the same layout.
+    by_version (spt-ios): a class of a file without type trees that trees has no tree for takes the one of the file's Unity version (version_tree), each object read to its exact end"""
+    le, doff, tlist, objs, ver = _tables(d, common, want, trees, by_version)
     for pid, start, size, ti in objs:
         cid, h, root = tlist[ti]
         if want and cid not in want: continue
-        if root is None: raise NoTree(f'class {cid} (type hash {h.hex()}) has no type tree available')
+        if root is None: raise NoTree(f'class {cid} (type hash {h.hex()}, Unity {ver}) has no type tree available')
         o = Reader(d, le); o.d = d[doff + start:doff + start + size]
-        yield cid, pid, _read(o, root)
+        if id(root) not in _VROOTS:
+            yield cid, pid, _read(o, root)
+            continue
+        o.strict = True
+        try: v = _read(o, root)
+        except (struct.error, IndexError, ValueError, MemoryError) as e: v, why = None, f'{type(e).__name__}: {e}'
+        else: why = None if o.p == len(o.d) else f'read {o.p:,} of its {len(o.d):,} bytes'
+        if why: raise NoTree(f'class {cid} (type hash {h.hex()}): the type tree of Unity {ver} (unity_trees.json) does not fit object {pid}: {why}')
+        yield cid, pid, v
 
 CLASS_TEXT_ASSET = 49
 
 def text_assets(d, common):
     """serialized file → yields (path ID, name, script bytes) of its TextAsset objects (class 49). The object starts with the same two fields in every Unity version these tools read
     (m_Name, then m_Script: an aligned string each), so it is read without a type tree, also from files that carry none"""
-    le, doff, tlist, objs = _tables(d, common, {CLASS_TEXT_ASSET}, None)
+    le, doff, tlist, objs, _ = _tables(d, common, {CLASS_TEXT_ASSET}, None)
     for pid, start, size, ti in objs:
         if tlist[ti][0] != CLASS_TEXT_ASSET: continue
         r = Reader(d, le); r.d = d[doff + start:doff + start + size]
@@ -445,14 +491,14 @@ def text_assets(d, common):
         if not 0 <= ln <= len(r.d) - r.p: continue
         yield pid, name, r.d[r.p:r.p + ln]
 
-def _tables(d, common, want, trees):
-    """serialized file → (little-endian, data offset, [(class ID, type hash, type tree or None)], [(path ID, start, size, type index)]): its type table and object table"""
+def _tables(d, common, want, trees, by_version=False):
+    """serialized file → (little-endian, data offset, [(class ID, type hash, type tree or None)], [(path ID, start, size, type index)], Unity version): its type table and object table"""
     msz, fsz, ver, doff = struct.unpack_from('>IIII', d, 0)
     if not 17 <= ver <= 22: raise ValueError(f'serialized file format {ver} is not supported')
     p = 16; le = d[p] == 0; p += 4
     if ver >= 22: msz, fsz, doff, _ = struct.unpack_from('>Iqqq', d, p); p += 28
     r = Reader(d, le); r.p = p
-    _, r.p = _cstr(d, r.p); r.u('i'); tt = r.u('?')
+    uver, r.p = _cstr(d, r.p); r.u('i'); tt = r.u('?')
     tlist = []
     for _ in range(r.u('i')):
         cid = r.u('i'); r.u('B'); r.u('h')
@@ -474,13 +520,19 @@ def _tables(d, common, want, trees):
                 stack.append(nd)
             if ver >= 21: n = r.u('i'); r.p += 4 * n   # type dependencies
             if trees is not None and (want is None or cid in want): trees.setdefault((cid, h), root)
-        elif trees is not None: root = trees.get((cid, h))
+        elif trees is not None:
+            root = trees.get((cid, h))
+            if root is None and by_version and (want is None or cid in want) and (vt := version_tree(cid, uver)):
+                root = vt[1]
+                if (cid, h) not in _VSAID:
+                    _VSAID.add((cid, h))
+                    print(f'unity type tree by version: class {cid} (type hash {h.hex()}) of Unity {uver}: the layout from Unity {vt[0]} (unity_trees.json)', flush=True)
         tlist.append((cid, h, root))
     objs = []
     for _ in range(r.u('i')):
         r.align(); pid = r.u('q'); start = r.u('q') if ver >= 22 else r.u('I'); size = r.u('I'); ti = r.u('i')
         objs.append((pid, start, size, ti))
-    return le, doff, tlist, objs
+    return le, doff, tlist, objs, uver
 
 def is_serialized(d):
     """does it look like a serialized file (big-endian header: format 17..22; from 22 the sizes follow +0x14)"""

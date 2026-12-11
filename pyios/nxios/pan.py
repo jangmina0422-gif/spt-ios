@@ -280,9 +280,29 @@ def is_game(f): return f.get('name', '').lower().endswith(GAME_EXTS) or is_sfx(f
 OTHER = []   # [(网盘路径, [不是游戏的文件…])]
 
 
-def _safe(n):
+def _safe(n):   # 本机文件夹名（网盘文件夹的名字）
     n = re.sub(r'[/\\:\0]', '_', n).strip().strip('.')
     return n[:80] or '未命名'
+
+
+def _fname(n):
+    """网盘文件在本机的文件名。太长时截短主名、保留扩展名：引擎按扩展名（.nsp / .xci …）认游戏文件，以前和文件夹名一样截到 80 个字，
+    下载站那种很长的文件名连扩展名一起截掉了，转换时就「没有认得的游戏文件」。按字节算（文件名最多 255 字节，留出 .part）"""
+    n = re.sub(r'[/\\:\0]', '_', n).strip().strip('.') or '未命名'
+    if len(n.encode()) <= 240: return n
+    stem, ext = os.path.splitext(n)
+    if not ext or len(ext.encode()) > 16: stem, ext = n, ''
+    return stem.encode()[:240 - len(ext.encode())].decode('utf-8', 'ignore').rstrip() + ext
+
+
+def _migrate(d, f):   # 以前截到 80 个字的本机文件名（_safe）：改成现在的名字，已经下载好的不用再下
+    old, new = _safe(f['name']), _fname(f['name'])
+    if old == new: return
+    for suf in ('', '.part'):
+        o, n = os.path.join(d, old + suf), os.path.join(d, new + suf)
+        if os.path.isfile(o) and not os.path.exists(n):
+            try: os.replace(o, n)
+            except OSError: pass
 
 
 def _read_mark(p):
@@ -444,7 +464,7 @@ def prune(docs, keys):
         if n == HOME or not os.path.isdir(d): continue
         mk = _read_mark(os.path.join(d, MARK)) or _read_mark(os.path.join(d, '.' + MARK + '.aside'))
         if not (mk and mk.get('minatool_pan') == 'game' and mk.get('path')) or mk['path'] in keys: continue
-        ours = {_safe(f['name']) for f in mk.get('files') or []}
+        ours = {g(f['name']) for f in mk.get('files') or [] for g in (_safe, _fname)}   # 以前的名字也算（截到 80 个字的）
         ours |= {x + '.part' for x in ours}
         try:
             for ps in json.load(open(os.path.join(d, UNPACKED), encoding='utf-8')).values(): ours |= {os.path.basename(p) for p in ps}
@@ -503,12 +523,13 @@ def download(game_dir, mark):
 
 
 def _done(d, f):
-    p = os.path.join(d, _safe(f['name']))
+    _migrate(d, f)
+    p = os.path.join(d, _fname(f['name']))
     return os.path.isfile(p) and (not f['size'] or os.path.getsize(p) == f['size'])
 
 
 def _get(d, f, i, n):
-    dst = os.path.join(d, _safe(f['name'])); part = dst + '.part'
+    dst = os.path.join(d, _fname(f['name'])); part = dst + '.part'
     size = f['size']; have = os.path.getsize(part) if os.path.isfile(part) else 0
     if size and have > size: os.remove(part); have = 0
     url = f'{BASE}/cloud/api/files/{f["id"]}/download'
@@ -766,7 +787,7 @@ def stream(nsp_dir, mark, bundle):
     vfs = Vfs(os.path.join(nsp_dir, CACHE_DIR)); names = []
     try:
         for f in todo:
-            n = _safe(f['name']); p = os.path.join(nsp_dir, n)
+            n = _fname(f['name']); p = os.path.join(nsp_dir, n)
             for q in (p, p + '.part'):
                 try: os.remove(q)
                 except OSError: pass
@@ -968,7 +989,7 @@ def cleanup(nsp_dir, result_file=None):
             try: freed += os.path.getsize(p); os.remove(p)
             except OSError: pass
     for f in mark.get('files') or []:
-        rm(os.path.join(nsp_dir, _safe(f['name']))); rm(os.path.join(nsp_dir, _safe(f['name']) + '.part'))
+        for g in (_safe, _fname): rm(os.path.join(nsp_dir, g(f['name']))); rm(os.path.join(nsp_dir, g(f['name']) + '.part'))
     try:
         for ps in json.load(open(os.path.join(nsp_dir, UNPACKED), encoding='utf-8')).values():
             for p in ps:

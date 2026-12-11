@@ -1,0 +1,48 @@
+# Only the converter's own app (app/: SwiftUI + PyRunner), compiled by Xcode on a GitHub Mac (free for a public repository). Everything else in the IPA
+# (Python, the native tools, the host kit, the engine, pyios) comes from the last IPA: tools/patch_ipa.py --app puts this app's files into it on Linux.
+# Its output: SPTConvert-app.zip (the .app without Frameworks / python / rt / hostkit), as a workflow artifact and on the build-app release.
+name: app-ios
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/**']
+    paths: ['app/**', '.github/workflows/app-ios.yml']
+permissions:
+  contents: write
+jobs:
+  app:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 26
+        run: X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s $X; xcodebuild -version
+      - name: Python.framework (headers and the library to link against)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: mkdir dl && cd dl && gh release download build-python-ios -p python-ios.tar.gz && tar -xzf python-ios.tar.gz && ls py-ios
+      - name: 编 App
+        run: |
+          brew install xcodegen > /dev/null 2>&1; xcodegen --version
+          cd app && mkdir -p Frameworks && cp -R ../dl/py-ios/Python.framework Frameworks/
+          xcodegen generate
+          xcodebuild -project SPTConvert.xcodeproj -scheme SPTConvert -configuration Release -destination 'generic/platform=iOS' -derivedDataPath dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build > build.log 2>&1 || { grep -E "error:|warning: .*Python" build.log | head -60; exit 1; }
+          grep -c "warning:" build.log || true
+      - name: 打包
+        run: |
+          APP=app/dd/Build/Products/Release-iphoneos/SPTConvert.app
+          rm -rf $APP/Frameworks $APP/_CodeSignature
+          ls -la $APP; file $APP/SPTConvert
+          git rev-parse --short HEAD > $APP/APPSTAMP
+          (cd $(dirname $APP) && zip -qry $GITHUB_WORKSPACE/SPTConvert-app.zip SPTConvert.app) && ls -la SPTConvert-app.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SPTConvert-app
+          path: SPTConvert-app.zip
+      - name: 上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create build-app --prerelease --title "converter app only (no engine, no Python)" --notes "tools/patch_ipa.py --app puts it into an IPA" || true
+          gh release upload build-app SPTConvert-app.zip --clobber

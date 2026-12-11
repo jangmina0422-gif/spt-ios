@@ -15,7 +15,9 @@ def load(kit):
 
 def check_sources(kit, dm, b=None):   # 工具包里预编的部分和手机上的 dm 源码必须是同一版本：逐个核对用到的 dm 文件
     b = b or load(kit); bad = []
+    here = set(b.get('game') or ())   # 按游戏在手机上编的源文件：内容可以和工具包不同（spt-ios 的本地补丁改它们，例如 DmGamepad.m 的 DM_TOUCH_HIDE）；头文件和预编部分照样要一致
     for rel, sha in b['dm_files'].items():
+        if rel in here: continue
         p = os.path.join(dm, rel)
         try:
             with open(p, 'rb') as f: h = hashlib.sha256(f.read()).hexdigest()[:16]

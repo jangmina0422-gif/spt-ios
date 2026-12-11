@@ -23,4 +23,26 @@ edit('dm/gfx/nvn/nvn_mtl.m', '''        return nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithData:d error:err];''', '''        return nil;
     }
     id<MTLLibrary> lib = dm_mtl_library_data(g_dev, d, err);   // spt-ios: a metallib or MSL source''')
+# spt-ios: the converter's default for which touch controls show (DM_TOUCH_HIDE in the game's dm/env.txt: lstick,dpad,rstick,l3r3);
+# the player's own choice in the in-game menu (NSUserDefaults DmPadShow) still wins, and Reset goes back to the converter's default
+edit('dm/ios/Sources/DmGamepad.m', '''- (void)loadCustomPrefs {
+    if (_ignoreSaved) return;''', '''static void dm_touch_hide_env(BOOL *h) {   // spt-ios: DM_TOUCH_HIDE=dpad,rstick,... (the converter's default for the touch controls)
+    const char *v = getenv("DM_TOUCH_HIDE");
+    if (!v || !*v) return;
+    static const char *const names[P_N] = {"lstick", "dpad", "rstick", "l3r3"};
+    for (int c = 0; c < P_N; c++) {
+        size_t n = strlen(names[c]);
+        for (const char *p = v; (p = strstr(p, names[c])); p += n)
+            if ((p == v || p[-1] == ',' || p[-1] == ' ') && (p[n] == 0 || p[n] == ',' || p[n] == ' ')) { h[c] = YES; break; }
+    }
+}
+- (void)loadCustomPrefs {
+    dm_touch_hide_env(_hidden);
+    if (_ignoreSaved) return;''')
+edit('dm/ios/Sources/DmGamepad.m', '''    if (any) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];''',
+     '''    if (any || getenv("DM_TOUCH_HIDE")) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];   // spt-ios: with a converter default, "all shown" is a choice to keep''')
+edit('dm/ios/Sources/DmGamepad.m', '''    _swapFace = NO;
+    memset(_hidden, 0, sizeof _hidden);''', '''    _swapFace = NO;
+    memset(_hidden, 0, sizeof _hidden);
+    dm_touch_hide_env(_hidden);   // spt-ios: Reset goes back to the converter's default''')
 print('local patches applied')

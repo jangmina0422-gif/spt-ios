@@ -527,7 +527,18 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;
     return NO;
 }
+static void dm_touch_hide_env(BOOL *h) {   // spt-ios: DM_TOUCH_HIDE=dpad,rstick,... (the converter's default for the touch controls)
+    const char *v = getenv("DM_TOUCH_HIDE");
+    if (!v || !*v) return;
+    static const char *const names[P_N] = {"lstick", "dpad", "rstick", "l3r3"};
+    for (int c = 0; c < P_N; c++) {
+        size_t n = strlen(names[c]);
+        for (const char *p = v; (p = strstr(p, names[c])); p += n)
+            if ((p == v || p[-1] == ',' || p[-1] == ' ') && (p[n] == 0 || p[n] == ',' || p[n] == ' ')) { h[c] = YES; break; }
+    }
+}
 - (void)loadCustomPrefs {
+    dm_touch_hide_env(_hidden);
     if (_ignoreSaved) return;
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     id swap = [d objectForKey:k_swap_face_key];
@@ -556,7 +567,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     NSMutableArray *a = [NSMutableArray arrayWithCapacity:P_N];
     BOOL any = NO;
     for (int c = 0; c < P_N; c++) { [a addObject:@(_hidden[c] ? 0 : 1)]; if (_hidden[c]) any = YES; }
-    if (any) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];
+    if (any || getenv("DM_TOUCH_HIDE")) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];   // spt-ios: with a converter default, "all shown" is a choice to keep
 }
 - (void)applyOpacity {   // scale each leaf layer's colors directly so _controls.opacity stays 1 (no full-screen off-screen compositing pass)
     CGFloat op = _padOpacity / 100.0;
@@ -619,6 +630,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     [self reset];
     _swapFace = NO;
     memset(_hidden, 0, sizeof _hidden);
+    dm_touch_hide_env(_hidden);   // spt-ios: Reset goes back to the converter's default
     _padScaleOverride = 0; _padOpacity = 100;
     if (!_ignoreSaved) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;

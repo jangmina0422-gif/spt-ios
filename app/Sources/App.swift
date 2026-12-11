@@ -30,6 +30,9 @@ final class Model: ObservableObject {
     @Published var keysNote = ""           // 没找到时，文件夹里有什么（帮助排查）
     @Published var free = ""
     @Published var running = false
+    @Published var current: URL?           // 正在转换的游戏
+    @Published var queue: [QueuedJob] = [] // 排队等着转换的游戏（同电脑版的转换队列：一个做完自动做下一个）
+    @Published var history: [String] = []  // 这一轮排队里做完的游戏和结果
     @Published var stage = ""
     @Published var step = ""
     @Published var lines: [LogLine] = []
@@ -65,6 +68,11 @@ final class Model: ObservableObject {
     @Published var keepExtracted: Bool { didSet { s_keep = keepExtracted } }
     @Published var extraEnv: String { didSet { s_env = extraEnv } }
     @Published var quickStart: Bool { didSet { s_quick = quickStart } }       // 点游戏直接开始，用记住的选项，不再弹出确认页
+    // 屏幕按键（触控）的默认显示：写进游戏的 dm/env.txt 的 DM_TOUCH_HIDE（spt-ios 的引擎补丁；游戏内菜单 → 触控按键 里还能改，关了菜单按钮也生效）
+    @Published var touchLStick: Bool { didSet { s_touchLStick = touchLStick } }
+    @Published var touchDpad: Bool { didSet { s_touchDpad = touchDpad } }
+    @Published var touchRStick: Bool { didSet { s_touchRStick = touchRStick } }
+    @Published var touchL3R3: Bool { didSet { s_touchL3R3 = touchL3R3 } }
 
     @Saved("ipaDirect") private var s_ipaDirect = false
     @Saved("showFPS") private var s_showFPS = true
@@ -91,6 +99,10 @@ final class Model: ObservableObject {
     @Saved("keep") private var s_keep = true
     @Saved("env") private var s_env = ""
     @Saved("quick") private var s_quick = false
+    @Saved("touchLStick") private var s_touchLStick = true
+    @Saved("touchDpad") private var s_touchDpad = true
+    @Saved("touchRStick") private var s_touchRStick = true
+    @Saved("touchL3R3") private var s_touchL3R3 = true
 
     let fm = FileManager.default
     var docs: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
@@ -106,6 +118,8 @@ final class Model: ObservableObject {
         makeFolder = true; copyIcon = true; renameFolder = true; saveLog = true; outInGame = false; keepExtracted = true; extraEnv = ""; quickStart = false
         romfs = "separate"; menuOn = true; menuButton = "normal"; menuLang = "auto"; bcCPU = true; motion = true; shaderFiles = false; cheats = false
         rotation = "auto"; portraitFull = false; lanPlay = false
+        touchLStick = true; touchDpad = true; touchRStick = true; touchL3R3 = true
+        touchLStick = s_touchLStick; touchDpad = s_touchDpad; touchRStick = s_touchRStick; touchL3R3 = s_touchL3R3
         ipaDirect = s_ipaDirect; showFPS = s_showFPS; openShare = s_openShare; lang = s_lang; langFallback = s_langFallback; allowDamaged = s_allowDamaged
         makeFolder = s_makeFolder; copyIcon = s_copyIcon; renameFolder = s_renameFolder; saveLog = s_saveLog; outInGame = s_outInGame
         keepExtracted = s_keep; extraEnv = s_env; quickStart = s_quick
@@ -184,6 +198,8 @@ final class Model: ObservableObject {
         } else if bcCPU { e.append("DM_TEX_BC_CPU=1") }
         if !menuOn { e.append("DM_MENU_BUTTON=off") } else if menuButton != "normal" { e.append("DM_MENU_BUTTON=\(menuButton)") }
         if ipaDirect { e.append("DM_LAUNCHER=0") }
+        let hide = [(touchLStick, "lstick"), (touchDpad, "dpad"), (touchRStick, "rstick"), (touchL3R3, "l3r3")].filter { !$0.0 }.map { $0.1 }
+        if !hide.isEmpty { e.append("DM_TOUCH_HIDE=" + hide.joined(separator: ",")) }
         for raw in extraEnv.split(whereSeparator: \.isNewline) {
             let l = raw.trimmingCharacters(in: .whitespaces)
             if let eq = l.firstIndex(of: "="), eq != l.startIndex, !l.hasPrefix("#") { e.append(l) }
@@ -223,12 +239,38 @@ final class Model: ObservableObject {
     }
     func startRemembered(_ game: URL) { let o = gameOpts(game); start(game, name: o.name, bundleID: o.bundleID, package: o.package) }
 
+    // 排队：转换中再点别的游戏就排到后面，做完一个自动做下一个（引擎一次只能转一个游戏：它的设置是整个程序共用的）
+    func isQueued(_ game: URL) -> Bool { queue.contains { $0.game == game } }
+    var touchSummary: String {
+        let off: [String] = [(touchLStick, "左摇杆"), (touchDpad, "十字键"), (touchRStick, "右摇杆"), (touchL3R3, "L3/R3")].filter { !$0.0 }.map { "不要" + $0.1 }
+        return off.isEmpty ? "全部显示" : off.joined(separator: "、")
+    }
+    func dequeue(_ game: URL) { queue.removeAll { $0.game == game } }
+    private func next() {
+        guard !running, !queue.isEmpty else { return }
+        let j = queue.removeFirst()
+        guard fm.fileExists(atPath: j.game.path) else { history.append("✗ \(j.game.lastPathComponent)：文件夹不在了，跳过"); next(); return }
+        start(j.game, name: j.name, bundleID: j.bundleID, package: j.package)
+    }
+
+    // 网盘的入口和网盘的游戏：文件夹里的 网盘.nsp 是 nxios/pan.py 写的记录（JSON），不是游戏
+    func panKind(_ game: URL) -> String? {
+        let m = game.appendingPathComponent("网盘.nsp")
+        guard let size = (try? m.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size < 1 << 20,
+              let d = try? Data(contentsOf: m), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return o["minatool_pan"] as? String
+    }
+
     func outURL(_ game: URL) -> URL {
         (outInGame ? game : docs).appendingPathComponent(game.lastPathComponent + ".ipa")
     }
 
     func start(_ game: URL, name: String = "", bundleID: String = "", package: String = "") {
-        guard !running else { return }
+        if running {
+            if current != game && !isQueued(game) { queue.append(QueuedJob(game: game, name: name, bundleID: bundleID, package: package)) }
+            return
+        }
+        if queue.isEmpty { history = [] }
         let out = outURL(game)
         let log = game.appendingPathComponent("打包日志.txt")
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
@@ -256,14 +298,14 @@ final class Model: ObservableObject {
         let jf = support.appendingPathComponent("job.json")
         guard let data = try? JSONSerialization.data(withJSONObject: job), (try? data.write(to: jf)) != nil else { result = "无法写入任务文件"; return }
         try? fm.removeItem(at: log); fm.createFile(atPath: log.path, contents: nil); try? fm.removeItem(atPath: jf.path + ".err")
-        running = true; stage = "启动 Python…"; step = ""; lines = []; nLines = 0; result = ""
+        running = true; current = game; stage = "启动 Python…"; step = ""; lines = []; nLines = 0; result = ""
         logURL = log; logPos = 0; partial = Data()
         UIApplication.shared.isIdleTimerDisabled = true
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tail() }
         nxr_run(Bundle.main.bundlePath, jf.path) { [weak self] rc, err in
             guard let self else { return }
             self.tail(); self.timer?.invalidate(); self.timer = nil
-            self.running = false; UIApplication.shared.isIdleTimerDisabled = false
+            self.running = false; self.current = nil
             if let err {
                 let ls = err.split(separator: "\n").map(String.init)
                 self.result = "Python 出错：\(ls.first ?? err)（完整错误在打包日志.txt）"
@@ -280,7 +322,10 @@ final class Model: ObservableObject {
             }
             if err == nil && rc == 0 && self.fm.fileExists(atPath: out.path) { self.finish(game: game, ipa: out, log: log, resultFile: rf) }
             else if !self.saveLog && err == nil && rc == 0 { try? self.fm.removeItem(at: log) }
+            let ok = err == nil && rc == 0
+            self.history.append("\(ok ? "✓" : "✗") \(game.lastPathComponent)：\(self.result.isEmpty ? (ok ? "完成" : "失败") : self.result)")
             self.scan()
+            if self.queue.isEmpty { UIApplication.shared.isIdleTimerDisabled = false } else { self.next() }
         }
     }
 
@@ -319,7 +364,7 @@ final class Model: ObservableObject {
             } else { add("没能放出 romfs.img：\(src)", red: true) }
         }
         result = "完成：\(ipa.lastPathComponent)"
-        if openShare { shareIPA = ipa }
+        if openShare && queue.isEmpty { shareIPA = ipa }   // 排队时不一个个弹分享：做好的 IPA 都在下面的列表里
     }
 
     func add(_ s: String, red: Bool = false) {
@@ -394,7 +439,9 @@ final class Model: ObservableObject {
     }
 }
 
-let gameExts: Set<String> = ["nsp"]   // 手机上的引擎只认 NSP（XCI / NSZ / XCZ / NUP 要等换成 NX2Apple 引擎）
+let gameExts: Set<String> = ["nsp", "nsz", "xci", "xcz", "nup"]   // NX2Apple 引擎认的游戏文件（NUP：Switch 2 的整合包）
+
+struct QueuedJob: Equatable { let game: URL; let name: String; let bundleID: String; let package: String }
 
 func titleIDs(in s: String) -> [String] {
     let re = try! NSRegularExpression(pattern: "(?<![0-9A-Fa-f])(0[14][0-9A-Fa-f]{14})(?![0-9A-Fa-f])")
@@ -430,13 +477,25 @@ struct ContentView: View {
                         if !m.keysNote.isEmpty { Text(m.keysNote).font(.caption).foregroundStyle(.secondary) }
                     }
                     Button { m.openInFiles() } label: { Label("打开本 App 的文件夹", systemImage: "folder") }
-                    if m.games.isEmpty { Text("还没有游戏。把 NSP 放进本 App 的文件夹（每个游戏一个文件夹，更新和 DLC 放在一起），再下拉刷新。").font(.footnote) }
+                    if m.games.isEmpty { Text("还没有游戏。把游戏文件（nsp / nsz / xci / xcz / nup）放进本 App 的文件夹（每个游戏一个文件夹，更新和 DLC 放在一起），再下拉刷新。").font(.footnote) }
                     ForEach(m.games, id: \.self) { g in
-                        Button { if m.quickStart { m.startRemembered(g) } else { picked = g } } label: { Label(g.lastPathComponent, systemImage: "gamecontroller") }
-                            .disabled(m.running || !m.keysOK)
-                            .contextMenu { Button { picked = g } label: { Label("选项…", systemImage: "slider.horizontal.3") } }
-                            .swipeActions { Button("选项") { picked = g }.tint(.blue) }
+                        let pan = m.panKind(g)
+                        Button {
+                            if pan == "home" || m.quickStart { m.startRemembered(g) } else { picked = g }   // 「网盘」入口：点一下就刷新，不用选项
+                        } label: {
+                            HStack {
+                                Label(pan == "home" ? "网盘（点一下刷新游戏列表）" : g.lastPathComponent,
+                                      systemImage: pan == "home" ? "icloud" : pan == "game" ? "icloud.and.arrow.down" : "gamecontroller")
+                                Spacer()
+                                if m.current == g { Text("转换中").font(.caption).foregroundStyle(.orange) }
+                                else if let i = m.queue.firstIndex(where: { $0.game == g }) { Text("排队第 \(i + 1) 个").font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                            .disabled(m.current == g || m.isQueued(g) || (!m.keysOK && pan != "home"))
+                            .contextMenu { if pan != "home" { Button { picked = g } label: { Label("选项…", systemImage: "slider.horizontal.3") } } }
+                            .swipeActions { if pan != "home" { Button("选项") { picked = g }.tint(.blue) } }
                     }
+                    if m.running { Text("转换中可以接着点别的游戏：会排进队列，做完一个自动做下一个。").font(.caption2).foregroundStyle(.secondary) }
                 } header: { Text("游戏") } footer: {
                     if let f = m.freeSpace(), f < 20 << 30 { Text("剩余空间只有 \(m.free)，一个游戏大约要 NSP 大小的 3 倍").foregroundStyle(.red) }
                 }
@@ -449,11 +508,22 @@ struct ContentView: View {
                         }
                     }
                 }
+                if !m.queue.isEmpty || m.history.count > 1 {
+                    Section("排队") {
+                        ForEach(Array(m.history.enumerated()), id: \.offset) { _, h in Text(h).font(.caption).foregroundStyle(h.hasPrefix("✗") ? Color.red : Color.secondary) }
+                        ForEach(Array(m.queue.enumerated()), id: \.element.game) { i, j in
+                            Label("\(i + 1). \(j.game.lastPathComponent)", systemImage: "clock")
+                                .swipeActions { Button("移出队列", role: .destructive) { m.dequeue(j.game) } }
+                        }
+                        if !m.queue.isEmpty { Button("清空队列", role: .destructive) { m.queue.removeAll() } }
+                    }
+                }
                 if m.running || !m.lines.isEmpty || !m.result.isEmpty {
                     Section("进度") {
+                        if m.running, let g = m.current { Text(g.lastPathComponent).font(.footnote).foregroundStyle(.secondary) }
                         if m.running { HStack { ProgressView(); Text(m.stage).bold() } } else if !m.result.isEmpty { Text(m.result).bold() }
                         if !m.step.isEmpty && m.running { Text(m.step).font(.caption).foregroundStyle(.secondary) }
-                        if m.running { Text("转换期间请留在本 App，切到后台 iOS 会暂停转换。").font(.caption2).foregroundStyle(.secondary) }
+                        if m.running { Text("转换期间请留在本 App（屏幕不会自动锁），切到后台 iOS 会暂停转换。").font(.caption2).foregroundStyle(.secondary) }
                         ForEach(m.lines.suffix(80)) { l in
                             Text(l.text).font(.system(.caption2, design: .monospaced)).foregroundStyle(l.red ? Color.red : Color.primary)
                         }
@@ -466,7 +536,7 @@ struct ContentView: View {
                     }
                 } }
                 Section {
-                    Button("删除工作文件（解包和中间产物）", role: .destructive) { confirmClean = true }.disabled(m.running)
+                    Button("删除工作文件（解包和中间产物）", role: .destructive) { confirmClean = true }.disabled(m.running || !m.queue.isEmpty)
                 }
             }
             .navigationTitle("Switch 移植工具")
@@ -545,6 +615,14 @@ struct SettingsView: View {
                 Text("竖屏时上半是游戏画面，下半是手柄按键。这些是做出来的游戏的默认值，进游戏后在启动器和游戏内菜单里还能改。\n局域网联机：同一个 Wi-Fi 下的几台设备一起玩（模拟 Switch 的本地通信），第一次会询问“本地网络”权限；连任天堂官方服务器的在线联网不支持。")
             }
             Section {
+                Toggle("左摇杆", isOn: $m.touchLStick)
+                Toggle("十字键（上下左右）", isOn: $m.touchDpad)
+                Toggle("右摇杆（屏幕右边，不画出来）", isOn: $m.touchRStick)
+                Toggle("L3 / R3", isOn: $m.touchL3R3)
+            } header: { Text("屏幕按键") } footer: {
+                Text("做出来的游戏默认显示哪些触控按键（关掉的不显示）。进游戏后在 菜单 → 触控按键 里还能改；关了菜单按钮也照样生效。连上实体手柄时屏幕按键会全部隐藏。")
+            }
+            Section {
                 Picker("游戏语言", selection: $m.lang) { ForEach(gameLanguages, id: \.0) { Text("\($0.1)  (\($0.0))").tag($0.0) } }
                 Toggle("不支持时自动换繁体中文，再不行用默认", isOn: $m.langFallback)
                 Toggle("允许损坏文件（强行打包，可能闪退）", isOn: $m.allowDamaged)
@@ -616,6 +694,7 @@ struct StartView: View {
                     Text("打开 App 时：\(m.ipaDirect ? "直接进游戏" : "先显示启动器设置")；显示帧率：\(m.showFPS ? "开" : "关")")
                     Text("方向：\(["auto": "自动", "landscape": "锁定横屏", "portrait": "锁定竖屏"][m.rotation] ?? m.rotation)；网络：\(m.lanPlay ? "局域网联机" : "离线")")
                     Text("游戏数据：\(m.romfs == "separate" ? "外置（另给 romfs.img）" : "打进 IPA")；体感：\(m.motion ? "开" : "关")\(m.cheats ? "；带金手指" : "")")
+                    Text("菜单按钮：\(m.menuOn ? "显示" : "隐藏")；屏幕按键：\(m.touchSummary)")
                     Text("游戏语言：\(gameLanguages.first { $0.0 == m.lang }?.1 ?? m.lang)\(m.langFallback ? "（不支持时换繁体中文 / 默认）" : "")")
                     Text("IPA 放在：\(m.outInGame ? "游戏文件夹里" : "App 文件夹最上层")\(m.openShare ? "；做完打开分享" : "")")
                 }.font(.footnote)
@@ -629,10 +708,10 @@ struct StartView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("开始") {
+                    Button(m.running ? "加入排队" : "开始") {
                         m.saveGameOpts(game, .init(name: name, bundleID: bundleID, package: package))
                         m.start(game, name: name, bundleID: bundleID, package: package); dismiss()
-                    }.disabled(m.running || !m.keysOK)
+                    }.disabled(m.current == game || m.isQueued(game) || !m.keysOK)
                 }
             }
         }

@@ -236,10 +236,11 @@ def find_games(limit=3000):
     """网盘里放着游戏文件的文件夹 → [(文件夹路径, [文件…])]；网盘最上层直接放的游戏文件算一个「网盘根目录」"""
     out, todo, seen, listing, other = [], [('', '')], 0, [], 0
     OTHER.clear()
+    global COMPLETE; COMPLETE = True
     while todo:
         fid, path = todo.pop(0)
         seen += 1
-        if seen > limit: say(f'网盘里文件夹太多，只看了前 {limit} 个'); break
+        if seen > limit: say(f'网盘里文件夹太多，只看了前 {limit} 个'); COMPLETE = False; break
         folders, files, _ = browse(fid)
         games = [f for f in files if is_game(f)]
         if games: out.append((path or '网盘根目录', games))
@@ -266,6 +267,7 @@ def find_games(limit=3000):
 
 
 LISTING = []
+COMPLETE = True   # 上次 find_games 看完了整个网盘（没看完时不删网盘里「没有了」的游戏）
 
 
 def is_sfx(f):   # 下载站的 Windows 自解压包（游戏压在里面）：转换时在 iPad 上直接解开
@@ -395,15 +397,14 @@ def refresh(docs):
         with open(os.path.join(home, '网盘文件清单.txt'), 'w', encoding='utf-8') as f:
             f.write('网盘里的全部文件夹和文件（标「游戏」的是认得的游戏文件：' + ' '.join(GAME_EXTS) + '）\n\n' + '\n'.join(LISTING) + '\n')
     except OSError: pass
-    if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz / nup）'); return 0
     keys = {k for k, _, _ in games}
+    gone = prune(docs, keys) if COMPLETE else 0
+    if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz / nup）' + (f'；已去掉 {gone} 个网盘里没有了的游戏' if gone else '')); return 0
     local = {}   # 网盘路径 → 已有的本地文件夹（转换完文件夹可能被改成了游戏名）
     for n in os.listdir(docs):
         d = os.path.join(docs, n); mk = _read_mark(os.path.join(d, MARK))
-        if not (mk and mk.get('minatool_pan') == 'game' and mk.get('path')): continue
-        if mk['path'] not in keys and os.listdir(d) == [MARK]:   # 以前列出来、还没下载过、现在不再这样分的：删掉
-            shutil.rmtree(d, ignore_errors=True); continue
-        local[mk['path']] = n
+        if mk and mk.get('minatool_pan') == 'game' and mk.get('path'): local[mk['path']] = n
+    new_games = 0
     used = set()
     for key, name0, files in games:
         name = base = _safe(name0)
@@ -421,12 +422,51 @@ def refresh(docs):
             have = [n for n in os.listdir(d) if n.lower().endswith(GAME_EXTS) and n != MARK]
             if have and (_read_mark(os.path.join(d, MARK)) or {}).get('minatool_pan') != 'game':   # 自己放的游戏（含本机 .nup 的占位）
                 say(f'  {name}：转换器里已经有这个文件夹和游戏文件，不动它'); continue
+        new_games += key not in local
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, MARK), 'w', encoding='utf-8') as f:
             json.dump({'minatool_pan': 'game', 'path': key, 'files': [{'id': x['id'], 'name': x['name'], 'size': int(x.get('size') or 0)} for x in files]}, f, ensure_ascii=False, indent=1)
         say(f'  {name}：{len(files)} 个文件，{total / 2**30:.2f} GB（网盘：{key}）')
-    say(f'找到 {len(games)} 个游戏。回到转换器下拉刷新，对想要的游戏点「转换」：直接从云盘边读边转（不下载游戏文件）')
+    say(f'网盘里共 {len(games)} 个游戏：新增 {new_games} 个，去掉 {gone} 个网盘里没有了的。对想要的游戏点「转换」：直接从云盘边读边转（不下载游戏文件）')
     return 0
+
+
+KEEP_EXTS = ('.ipa',)            # 网盘里没有了的游戏：这些是做好的东西，留着
+KEEP_DIRS = ('拷进游戏App的文件',)   # nxios.app.SEPARATE_DIR（外置游戏数据）
+
+
+def prune(docs, keys):
+    """每次刷新网盘：网盘里已经没有的游戏，从转换器列表里去掉——删掉它的占位、从网盘下载 / 解出来的游戏文件、工作文件和缓存。
+    文件夹里做好的 IPA、外置游戏数据、自己放进去的游戏文件不删（文件夹留着，只是不再当成网盘游戏列出来）；什么都没留下就整个文件夹删掉"""
+    gone = 0
+    for n in sorted(os.listdir(docs)):
+        d = os.path.join(docs, n)
+        if n == HOME or not os.path.isdir(d): continue
+        mk = _read_mark(os.path.join(d, MARK)) or _read_mark(os.path.join(d, '.' + MARK + '.aside'))
+        if not (mk and mk.get('minatool_pan') == 'game' and mk.get('path')) or mk['path'] in keys: continue
+        ours = {_safe(f['name']) for f in mk.get('files') or []}
+        ours |= {x + '.part' for x in ours}
+        try:
+            for ps in json.load(open(os.path.join(d, UNPACKED), encoding='utf-8')).values(): ours |= {os.path.basename(p) for p in ps}
+        except (OSError, ValueError): pass
+        keep = []
+        for x in os.listdir(d):
+            low = x.lower()
+            if low.endswith(KEEP_EXTS) or x in KEEP_DIRS or (low.endswith(GAME_EXTS) and x != MARK and x not in ours): keep.append(x)
+        if not keep: shutil.rmtree(d, ignore_errors=True)
+        else:
+            _drop_shells(d)
+            for x in os.listdir(d):
+                if x in keep: continue
+                p = os.path.join(d, x)
+                if os.path.isdir(p) and not os.path.islink(p): shutil.rmtree(p, ignore_errors=True)
+                else:
+                    try: os.remove(p)
+                    except OSError: pass
+            say(f'  {n}：网盘里没有了，已从列表去掉（留下了 {"、".join(keep[:3])}{" 等" if len(keep) > 3 else ""}）')
+        if not keep: say(f'  {n}：网盘里没有了，已删掉')
+        gone += 1
+    return gone
 
 
 class Bar:

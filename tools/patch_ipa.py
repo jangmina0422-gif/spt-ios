@@ -44,14 +44,6 @@ with zipfile.ZipFile(src) as zi:
     with open(os.path.join(zd, 'Info.plist'), 'w') as f: f.write(plist)
     for n in ('zbic', 'zbic.origin', 'Info.plist', 'LICENSE'): new[zfw + n] = os.path.join(zd, n)
     new[f'Payload/{app}/python/site-packages/zbic.cpython-314-iphoneos.fwork'] = os.path.join(zd, 'zbic.fwork')
-    # Info.plist：开启音频后台模式，让转换切到后台也能继续（nxios.bg 转换时保持一个无声音频会话）
-    import plistlib
-    infop = f'Payload/{app}/Info.plist'
-    info = plistlib.loads(zi.read(infop))
-    modes = set(info.get('UIBackgroundModes') or []); modes.add('audio')
-    info['UIBackgroundModes'] = sorted(modes)
-    plist_out = os.path.join(tmp, 'Info.plist'); open(plist_out, 'wb').write(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
-    new[infop] = plist_out
     natives = {k for k in new if not k.startswith(pre)}
     fw = f'Payload/{app}/Frameworks/nxvfs.dylib'
     changed = added = removed = 0

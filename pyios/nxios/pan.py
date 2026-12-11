@@ -795,6 +795,23 @@ def stream(nsp_dir, mark, bundle):
 UNPACKED = '.网盘-解压.json'   # {网盘文件 id: [解出来的文件]}
 
 
+def folder_files(path, file_id=None):
+    """网盘里 path 这个文件夹（刷新时记下的路径）里的文件。file_id 不在里面时，再看下一层的子文件夹（一个游戏分几个子文件夹放时）"""
+    fid = ''
+    if path and path != '网盘根目录':
+        for part in path.split('/'):
+            folders, _, _ = browse(fid)
+            fid = next((x['id'] for x in folders if x.get('name') == part and x.get('id')), None)
+            if fid is None: return []
+    folders, files, _ = browse(fid)
+    if file_id is None or any(x.get('id') == file_id for x in files): return files
+    for sub in folders:
+        if sub.get('id'):
+            got = browse(sub['id'])[1]
+            if any(x.get('id') == file_id for x in got): return got
+    return files
+
+
 class CloudFile:
     """网盘里的一个文件，按需读（4 MB 一块，往后预读）：给解压用，不下载整个文件"""
     def __init__(self, f, cache_dir=None):
@@ -806,7 +823,7 @@ class CloudFile:
     def close(self): self.vfs.close()
 
 
-def unpack_sfx(nsp_dir, f, docs, home, bundle=None):
+def unpack_sfx(nsp_dir, f, docs, home, bundle=None, path=''):
     from nxios import unpack
     rec_p = os.path.join(nsp_dir, UNPACKED)
     try: rec = json.load(open(rec_p, encoding='utf-8'))
@@ -818,7 +835,9 @@ def unpack_sfx(nsp_dir, f, docs, home, bundle=None):
     cf = CloudFile(f, os.path.join(nsp_dir, CACHE_DIR))
     try:
         unrar = os.path.join(bundle, 'Frameworks', 'unrar.dylib') if bundle else os.environ.get('NXIOS_UNRAR')
-        out = unpack.unpack(cf, int(f['size']), nsp_dir, unpack.passwords_for(nsp_dir, home, docs), Bar('解压'), unrar)
+        from nxios import rar
+        vols = rar.Volumes(f['name'], lambda: folder_files(path, f['id']), lambda x: CloudFile(x, os.path.join(nsp_dir, CACHE_DIR)), say)
+        out = unpack.unpack(cf, int(f['size']), nsp_dir, unpack.passwords_for(nsp_dir, home, docs), Bar('解压'), unrar, vols)
     except unpack.NeedPassword:
         raise PanError(f'{f["name"]} 有解压密码，常见的密码都不对：在这个游戏的文件夹（或「{HOME}」文件夹）里放一个「解压密码.txt」，'
                        '里面写下载站给的密码，再点一次转换')
@@ -854,7 +873,7 @@ def before_build(nsp_dir, bundle=None):
         if kind == 'local': raise _Local
         home = ensure_home(docs)
         login(home)   # 登录过期时用账号密码重新登录
-        for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home, bundle)
+        for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home, bundle, mark.get('path') or '')
         rest = dict(mark, files=[x for x in mark.get('files') or [] if not is_sfx(x)])
         st = stream(nsp_dir, rest, bundle) if rest['files'] else None
         if st is None and rest['files']: download(nsp_dir, rest)

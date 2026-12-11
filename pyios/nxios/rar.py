@@ -1,11 +1,12 @@
 # RAR（下载站自解压包 .exe 里装的是 RAR 时）：用 RARLAB 的 UnRAR（App 的 Frameworks/unrar.dylib，unrar/build.sh 编的）解。
 # 压缩包从网盘边读边解：unrar 读压缩包时回调这里的 read_at（unrar/spt_unrar.cpp），不下载整个 .exe。
-# 支持 RAR4 / RAR5、固实、加密（只加密内容，或连文件名一起加密）、自解压。不支持分卷（.part1.rar、.r00 …）。
+# 支持 RAR4 / RAR5、固实、加密（只加密内容，或连文件名一起加密）、自解压、分卷（其余各卷在网盘同一个文件夹里：xxx.part2.rar … 或 xxx.r00 …）。
 import ctypes as C, os, re
 
 RAR_OM_LIST, RAR_OM_EXTRACT = 0, 1
 RAR_SKIP, RAR_TEST, RAR_EXTRACT = 0, 1, 2
-UCM_PROCESSDATA, UCM_NEEDPASSWORDW = 1, 4
+UCM_CHANGEVOLUME, UCM_PROCESSDATA, UCM_CHANGEVOLUMEW, UCM_NEEDPASSWORDW = 0, 1, 3, 4
+RAR_VOL_ASK, RAR_VOL_NOTIFY = 0, 1
 RHDF_SPLITBEFORE, RHDF_SPLITAFTER, RHDF_ENCRYPTED, RHDF_DIRECTORY = 0x01, 0x02, 0x04, 0x20
 ROADF_VOLUME, ROADF_SOLID, ROADF_ENCHEADERS = 0x0001, 0x0008, 0x0080
 ERAR_END_ARCHIVE, ERAR_BAD_DATA, ERAR_MISSING_PASSWORD, ERAR_BAD_PASSWORD = 10, 12, 22, 24
@@ -71,7 +72,7 @@ class Entry:
 
 class _Open:   # 一次打开（RAROpenArchiveEx 的句柄和它要一直留着的回调、缓冲区）
     def __init__(self, arc, mode, pw, on_data):
-        self.arc, self.pw, self.on_data, self.asked = arc, pw, on_data, 0
+        self.arc, self.pw, self.on_data, self.asked, self.cur = arc, pw, on_data, 0, 1   # cur：正在读第几卷
         self.cb = CALLBACK(self._cb)
         self.cmt = C.create_unicode_buffer(32 << 10)
         d = self.d = OpenData()
@@ -91,7 +92,18 @@ class _Open:   # 一次打开（RAROpenArchiveEx 的句柄和它要一直留着�
                 b = C.create_unicode_buffer(self.pw); C.memmove(p1, b, C.sizeof(b)); return 1
             if msg == UCM_PROCESSDATA:
                 return 1 if self.on_data is None or self.on_data(p1, p2) is not False else -1
-            return -1   # 换分卷（不支持）、超大字典（iPad 内存不够）、ANSI 密码（上面已经回答过）
+            if msg in (UCM_CHANGEVOLUMEW, UCM_CHANGEVOLUME):   # 分卷：unrar 换到了下一卷（NOTIFY），或者打不开它想要的下一卷（ASK）
+                wide = msg == UCM_CHANGEVOLUMEW
+                cur = C.wstring_at(p1) if wide else C.string_at(p1).decode('utf-8', 'replace')
+                if p2 == RAR_VOL_NOTIFY: self.cur = self.arc.byname.get(cur, self.cur + 1); return 1
+                name = self.arc.volume(self.cur + 1)
+                if name is None:
+                    if self.arc.missing is None: self.arc.missing = self.cur + 1
+                    return -1
+                if wide: b = C.create_unicode_buffer(name.decode()); C.memmove(p1, b, C.sizeof(b))
+                else: C.memmove(p1, name + b'\0', len(name) + 1)
+                return 1
+            return -1   # 超大字典（iPad 内存不够）、ANSI 密码（上面已经回答过）
         except BaseException as e:   # 回调里不能把异常抛回 C：记下来，让 unrar 停下，回到 Python 再抛
             self.arc.err = self.arc.err or e
             return -1
@@ -118,35 +130,54 @@ class _Open:   # 一次打开（RAROpenArchiveEx 的句柄和它要一直留着�
 
 class Archive:
     """网盘里（或本机）的 RAR：f 有 read_at(偏移, 长度)"""
-    def __init__(self, lib_path, f, size):
-        self.lib, self.f, self.size, self.err = load(lib_path), f, size, None
-        self.name = f'/spt-rar/{os.getpid()}-{id(self)}.rar'.encode()
-        self.read = READ(self._read)
-        if self.lib.spt_rar_vfile(self.name, size, C.cast(self.read, C.c_void_p), None): raise RarError(21, '登记压缩包')
+    def __init__(self, lib_path, f, size, volumes=None):
+        self.lib, self.err, self.missing, self.volumes = load(lib_path), None, None, volumes
+        self.key = f'{os.getpid()}-{id(self)}'
+        self.vols, self.byname = {}, {}   # 第几卷 → (登记的名字, 读的回调)；名字 → 第几卷
+        self.name = self._register(1, f, size)
 
-    def _read(self, ctx, off, buf, n):
+    def _register(self, k, f, size):   # unrar 打开这个名字时，读的是 f（spt_rar_vfile）
+        name = f'/spt-rar/{self.key}/v.part{k}.rar'.encode()
+        cb = READ(lambda ctx, off, buf, n: self._read(f, off, buf, n))
+        if self.lib.spt_rar_vfile(name, size, C.cast(cb, C.c_void_p), None): raise RarError(21, '登记压缩包')
+        self.vols[k] = (name, cb); self.byname[name.decode()] = k
+        return name
+
+    def volume(self, k):
+        """第 k 卷登记的名字；没有这一卷时 None"""
+        if k not in self.vols:
+            got = self.volumes.get(k) if self.volumes else None
+            if not got: return None
+            self._register(k, *got)
+        return self.vols[k][0]
+
+    def _read(self, f, off, buf, n):
         try:
-            b = self.f.read_at(off, n)
+            b = f.read_at(off, n)
             C.memmove(buf, b, len(b))
             return len(b)
         except BaseException as e:
             self.err = self.err or e
             return -1
 
-    def check(self):   # 回调里出过错（网盘读不了、用户停止…）：抛出来
+    def check(self):   # 回调里出过错（网盘读不了、用户停止、缺分卷…）：抛出来
         if self.err is not None:
             e, self.err = self.err, None
             raise e
+        if self.missing is not None:
+            k, self.missing = self.missing, None
+            raise MissingVolume(k, self.volumes.hint(k) if self.volumes else '')
 
     def open(self, mode=RAR_OM_LIST, pw=None, on_data=None): return _Open(self, mode, pw, on_data)
 
-    def close(self): self.lib.spt_rar_vfile(self.name, 0, None, None)
+    def close(self):
+        for name, _ in self.vols.values(): self.lib.spt_rar_vfile(name, 0, None, None)
+        if self.volumes: self.volumes.close()
 
     def listing(self, pw=None):
-        """(压缩包标志, 注释, [Entry])"""
+        """(压缩包标志, 注释, [Entry])。分卷的话会一卷卷读过去（只读文件头），缺哪一卷这里就知道了"""
         o = self.open(RAR_OM_LIST, pw)
         try:
-            if o.flags & ROADF_VOLUME: raise Volume()
             ents = []
             for e in o.headers():
                 ents.append(e)
@@ -236,8 +267,55 @@ def find_password(arc, passwords, say=print):
     raise NeedPassword('压缩包有密码，试过的密码都不对')
 
 
-class Volume(RarError):
-    def __init__(self): Exception.__init__(self, '这是分卷压缩包（.part1.rar、.r00 这种），转换器只解得开单个的：请在电脑上解开，把游戏文件传回网盘'); self.code = 15
+class MissingVolume(RarError):
+    def __init__(self, k, hint=''):
+        Exception.__init__(self, f'这是分卷压缩包（游戏分成了好几个文件），缺第 {k} 卷' + (f'（文件名一般是「{hint}」）' if hint else '')
+                           + '：把其余的分卷都传到网盘里这个游戏的同一个文件夹，再点一次转换')
+        self.code, self.k = 15, k
+
+
+class Volumes:
+    """分卷压缩包的其余各卷，按编号：xxx.part2.rar、xxx.part3.rar …（新的命名），或 xxx.r00、xxx.r01 …（旧的，r00 是第 2 卷）。
+    first：第一卷的文件名（自解压包是 .exe）；list_files()：同一个文件夹里的文件 [{'name', 'size', …}]，要第 2 卷时才去列；
+    open_file(文件)：有 read_at 的对象（网盘文件）"""
+    def __init__(self, first, list_files, open_file, say=print):
+        self.first, self.list_files, self.open_file, self.say = first, list_files, open_file, say
+        self.stem = re.sub(r'(\.part0*1)?\.(exe|rar)$', '', first, flags=re.I)
+        self.by_k, self.opened = None, []
+
+    @staticmethod
+    def number(name):   # (第几卷, 去掉卷号的名字) 或 None
+        m = re.search(r'\.part0*(\d+)\.(rar|exe)$', name, re.I)
+        if m: return int(m.group(1)), name[:m.start()]
+        m = re.search(r'\.r(\d\d)$', name, re.I)
+        if m: return int(m.group(1)) + 2, name[:m.start()]
+        return None
+
+    def _scan(self):
+        found, other = {}, {}
+        for f in self.list_files() or []:
+            n = f.get('name', '')
+            got = self.number(n)
+            if not got or n == self.first or got[0] < 2: continue
+            k, stem = got
+            (found if stem.lower() == self.stem.lower() else other).setdefault(k, f)
+        self.by_k = found or other   # 名字对不上（改过名）：就用这个文件夹里的分卷
+
+    def get(self, k):
+        if self.by_k is None: self._scan()
+        f = self.by_k.get(k)
+        if not f: return None
+        self.say(f'  分卷第 {k} 卷：{f.get("name")}（{int(f.get("size") or 0) / 2**30:.2f} GB）')
+        o = self.open_file(f); self.opened.append(o)
+        return o, int(f.get('size') or 0)
+
+    def hint(self, k): return f'{self.stem}.part{k}.rar'
+
+    def close(self):
+        for o in self.opened:
+            try: o.close()
+            except Exception: pass
+        self.opened = []
 
 
 class NeedPassword(RarError):
@@ -245,16 +323,15 @@ class NeedPassword(RarError):
 
 
 # ---------------------------------------------------------------- 解压
-def extract(lib_path, f, size, dest, passwords, bar=None, say=print, space=None, safe_join=None):
+def extract(lib_path, f, size, dest, passwords, bar=None, say=print, space=None, safe_join=None, volumes=None):
     """把 RAR 解到 dest，返回解出来的文件（路径）。space(dest, 总大小)：空间不够时抛错"""
-    arc = Archive(lib_path, f, size)
+    arc = Archive(lib_path, f, size, volumes)
     try:
         pw, flags, comment, ents = find_password(arc, passwords, say)
-        if flags & ROADF_VOLUME or any(e.flags & (RHDF_SPLITBEFORE | RHDF_SPLITAFTER) for e in ents): raise Volume()
         files = [e for e in ents if not e.dir]
         total = sum(e.size for e in files)
         say(f'自解压包里是 RAR 压缩包：{len(files)} 个文件，解开后 {total / 2**30:.2f} GB' + (f'（有密码，找到了：{pw}）' if pw else '')
-            + ('，固实' if flags & ROADF_SOLID else ''))
+            + ('，固实' if flags & ROADF_SOLID else '') + (f'，分卷（{len(arc.vols)} 卷）' if flags & ROADF_VOLUME else ''))
         for e in files:
             if e.size >= 64 << 20: say(f'  {e.name}  {e.size / 2**30:.2f} GB')
         if space: space(dest, total)

@@ -491,9 +491,9 @@ def stub_passwords(f, end):
     return (first + near + rest)[:4000]   # 封顶：最坏情况也别试太久
 
 
-def unpack(f, size, dest, passwords, bar=None, unrar=None):
+def unpack(f, size, dest, passwords, bar=None, unrar=None, volumes=None):
     """f: 有 read_at(偏移, 长度) 的对象（网盘文件）。解到 dest，返回解出来的文件；游戏文件在子文件夹里的挪到 dest 最上层。
-    unrar：unrar.dylib 的路径（App 的 Frameworks 里），解 RAR 要用"""
+    unrar：unrar.dylib 的路径（App 的 Frameworks 里），解 RAR 要用；volumes：分卷 RAR 的其余各卷（rar.Volumes）"""
     kind, base = find_archive(f, size)
     if kind in ('7z', 'zip', 'RAR'):
         cands = stub_passwords(f, _zip_start(f) if kind == 'zip' else base)
@@ -518,8 +518,9 @@ def unpack(f, size, dest, passwords, bar=None, unrar=None):
         out = _unzip(f, size, dest, passwords, bar)
     elif kind == 'RAR' and unrar and os.path.isfile(unrar):
         from nxios import rar
-        try: out = rar.extract(unrar, f, size, dest, passwords, bar, say, _space, _safe_join)
+        try: out = rar.extract(unrar, f, size, dest, passwords, bar, say, _space, _safe_join, volumes)
         except rar.NeedPassword as e: raise NeedPassword(str(e))
+        except rar.MissingVolume as e: raise UnpackError(str(e))
         except rar.RarError as e: raise UnpackError(f'RAR 压缩包解不开：{e}')
     else:
         raise UnpackError(f'自解压包里是 {kind}，转换器解不开：请在电脑上解开（7-Zip / WinRAR），把游戏文件传回网盘')

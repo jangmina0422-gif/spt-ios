@@ -140,9 +140,26 @@ class R:
     def __init__(self, f): self.f = f
     def read(self, off, n): return whole[off:min(off + n, cut)]
 real_ranged = pan._Ranged; pan._Ranged = R
-try: pads = pan._pfs_pads([{'id': 'd1', 'name': '[DLC]炎.nsp', 'size': cut}, {'id': 'x', 'name': 'notes.txt', 'size': 5}])
+class Broken:
+    def __init__(self, f): pass
+    def read(self, off, n): raise OSError('HTTP 403')
+try:
+    pads, notes = pan._pfs_pads([{'id': 'd1', 'name': '[DLC]炎.nsp', 'size': cut}, {'id': 'x', 'name': 'notes.txt', 'size': 5}])
+    pan._Ranged = Broken; _, notes2 = pan._pfs_pads([{'id': 'd2', 'name': 'b.nsp', 'size': 9}])
 finally: pan._Ranged = real_ranged
-check('stream finds the packages to pad (headers read from the cloud)', pads == {'d1': len(whole)}, pads)
+check('stream finds the packages to pad (headers read from the cloud)', pads == {'d1': len(whole)} and notes == [], (pads, notes))
+check('a header that could not be read is said in the log', notes2 and notes2[0][0] == 'b.nsp' and 'HTTP 403' in notes2[0][1], notes2)
+xml = pfs([('a.nca', 115000), ('b.cnmt.nca', 3584), ('c.tik', 704), ('c.cert', 1792), ('b.cnmt.xml', 900)])
+check('the certificate and a cnmt.xml after it short: padded (neither is read)', pan._pfs_pad(xml[:len(xml) - 1000], len(xml) - 1000) == len(xml))
+why = pan._pfs_check(whole[:len(whole) - 1792 - 100], len(whole) - 1792 - 100)[1]
+check('short into the ticket: the log says what is missing', 'c.tik' in why, why)
+L = tempfile.mkdtemp(prefix='pan-pad-')
+try:
+    open(os.path.join(L, 'x.nsp'), 'wb').write(whole[:cut]); open(os.path.join(L, 'y.nsp'), 'wb').write(whole[:len(whole) - 2000])
+    pan._pad_local(L, {'files': [{'id': 'a', 'name': 'x.nsp', 'size': cut}, {'id': 'b', 'name': 'y.nsp', 'size': len(whole) - 2000}]})
+    check('a package already on the iPad, short of its certificate: zeros appended; one short into its ticket left', os.path.getsize(os.path.join(L, 'x.nsp')) == len(whole)
+          and open(os.path.join(L, 'x.nsp'), 'rb').read() == whole[:cut] + bytes(len(whole) - cut) and os.path.getsize(os.path.join(L, 'y.nsp')) == len(whole) - 2000)
+finally: shutil.rmtree(L, ignore_errors=True)
 v = pan.Vfs(None); v.add('炎.nsp', 'd1', cut); v.vsize['炎.nsp'] = len(whole)
 v._read = lambda rel, src, off, n: whole[off:off + n] if off + n <= cut else (_ for _ in ()).throw(AssertionError('read past the real file'))
 c = socket.create_connection(('127.0.0.1', v.port)); fr = c.makefile('rb')

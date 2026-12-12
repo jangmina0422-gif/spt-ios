@@ -1071,37 +1071,62 @@ class Stream:
     def __init__(self, vfs, lib): self.vfs, self.lib = vfs, lib
 
 
-def _pfs_pad(head, size):
-    """PFS0（.nsp / .nsz）比文件表说的短，而且超出去的只有证书（.cert：ticket 的签名链，解包和取 title key 都用不到）：返回补齐后的大小，否则 0。
-    太鼓达人的几百个 DLC 都是这样，各少几字节到一千多字节；nx_extract 遇到超出范围的项就整个跳过（PFS0 entry … lies outside the package payload）"""
+NEEDED = ('.nca', '.ncz', '.tik')   # 解包要用的项：游戏内容、content meta、ticket（title key）；其余（.cert 证书、.xml、.jpg）解包用不到
+
+
+def _pfs_check(head, size):
+    """PFS0（.nsp / .nsz）比文件表说的短：(补齐后的大小, '') 当超出去的都是解包用不到的项（.cert：ticket 的签名链；.xml、.jpg），
+    否则 (0, 说明)；不短或不是 PFS0：(0, '')。太鼓达人的 DLC 是这样，各少几字节到一千多字节：nx_extract 遇到超出范围的项就整个跳过（PFS0 entry … lies outside the package payload）"""
     import struct
-    if len(head) < 16 or head[:4] != b'PFS0': return 0
+    if len(head) < 16 or head[:4] != b'PFS0': return 0, ''
     count, strings = struct.unpack_from('<II', head, 4)
     hs = 16 + 24 * count + strings
-    if not 0 < count <= 4096 or hs > len(head): return 0
+    if not 0 < count <= 4096: return 0, ''
+    if hs > len(head): return 0, f'文件表有 {hs} 字节，没读全'
     table = head[16 + 24 * count:hs]
     end, over = 0, []
     for i in range(count):
         off, sz, no = struct.unpack_from('<QQI', head, 16 + 24 * i)
-        name = table[no:].split(b'\0', 1)[0].lower()
+        name = table[no:].split(b'\0', 1)[0].decode('utf-8', 'replace')
         e = hs + off + sz; end = max(end, e)
         if e > size: over.append(name)
-    if not over or end - size > 1 << 20: return 0
-    return end if all(n.endswith(b'.cert') for n in over) else 0
+    if not over: return 0, ''
+    if end - size > 1 << 20: return 0, f'少了 {end - size} 字节（{"、".join(over)}）'
+    bad = [n for n in over if n.lower().endswith(NEEDED)]
+    return (0, f'少了 {end - size} 字节，缺到了解包要用的 {"、".join(bad)}') if bad else (end, '')
+
+
+def _pfs_pad(head, size): return _pfs_check(head, size)[0]
 
 
 def _pfs_pads(files):
-    """{文件 id: 补齐后的大小}：每个 .nsp / .nsz 读一次文件头（几个一起读）"""
+    """每个 .nsp / .nsz 读一次文件头（几个一起读）→ ({文件 id: 补齐后的大小}, [(文件名, 补不了的原因)])"""
     import concurrent.futures
     def one(f):
         try:
             size = int(f.get('size') or 0)
-            return f['id'], _pfs_pad(_Ranged(f).read(0, min(size, 0x8000)), size)
-        except Exception: return f['id'], 0
+            return f, *_pfs_check(_Ranged(f).read(0, min(size, 0x8000)), size)
+        except Exception as e: return f, 0, f'文件头没读到（{type(e).__name__}: {e}）'
     todo = [f for f in files if f.get('name', '').lower().endswith(('.nsp', '.nsz')) and f.get('size')]
-    if not todo: return {}
+    if not todo: return {}, []
     with concurrent.futures.ThreadPoolExecutor(8) as ex:   # 同 probe
-        return {i: v for i, v in ex.map(one, todo) if v}
+        got = list(ex.map(one, todo))
+    return {f['id']: v for f, v, _ in got if v}, [(f['name'], why) for f, v, why in got if why]
+
+
+def _pad_local(nsp_dir, mark):
+    """已经在本机的网盘文件（下载过的）同样检查：只缺解包用不到的部分就在末尾补 0（只补 64 MB 以内的小文件：补过的文件下次会当成没下载完，重新从云盘读），缺到了要用的就在日志里说"""
+    for f in mark.get('files') or []:
+        if not f.get('name', '').lower().endswith(('.nsp', '.nsz')) or not _done(nsp_dir, f): continue
+        p = os.path.join(nsp_dir, _fname(f['name']))
+        try:
+            with open(p, 'rb') as o: head = o.read(0x8000)
+            v, why = _pfs_check(head, os.path.getsize(p))
+            if why: say(f'  {f["name"]}（本机）：{why}')
+            elif v and v - os.path.getsize(p) <= 1 << 20 and v <= 64 << 20:
+                with open(p, 'r+b') as o: o.truncate(v)
+                say(f'  {f["name"]}（本机）：末尾缺的只是解包用不到的部分，补齐了 {v - f["size"]} 字节')
+        except OSError: pass
 
 
 def stream(nsp_dir, mark, bundle):
@@ -1111,7 +1136,7 @@ def stream(nsp_dir, mark, bundle):
     todo = [f for f in mark.get('files') or [] if not _done(nsp_dir, f)]
     if not todo: return None   # 都已经在本机了
     vfs = Vfs(os.path.join(nsp_dir, CACHE_DIR)); names = []
-    pads = _pfs_pads(todo)
+    pads, notes = _pfs_pads(todo)
     try:
         for f in todo:
             n = _fname(f['name']); p = os.path.join(nsp_dir, n)
@@ -1132,7 +1157,9 @@ def stream(nsp_dir, mark, bundle):
         from nxios import nupmap   # 空壳不能 mmap：.nup 改成按需读
         for n in names:
             st_ = os.stat(os.path.join(nsp_dir, n)); nupmap.SHELLS.add((st_.st_dev, st_.st_ino))
-        if pads: say(f'  {len(pads)} 个文件末尾少了一点：缺的只是最后的证书（.cert，解包用不到），按补齐了算，不再跳过（{"、".join([f["name"] for f in todo if f["id"] in pads][:3])}{" 等" if len(pads) > 3 else ""}）')
+        for nm, why in notes[:8]: say(f'  {nm}：{why}')
+        if len(notes) > 8: say(f'  …还有 {len(notes) - 8} 个文件同样')
+        if pads: say(f'  {len(pads)} 个文件末尾少了一点：缺的只是解包用不到的部分（最后的证书 .cert 等），按补齐了算，不再跳过（{"、".join([f["name"] for f in todo if f["id"] in pads][:3])}{" 等" if len(pads) > 3 else ""}）')
         say(f'边读边转：{len(todo)} 个文件（{sum(f["size"] for f in todo) / 2**30:.2f} GB）不下载，转换时直接从云盘读'
             f'（接管了 {lib.nxvfs_stat(0)} 个程序的 {slots} 处文件读取）')
         return Stream(vfs, lib)
@@ -1272,6 +1299,7 @@ def before_build(nsp_dir, bundle=None, keys=None):
         mark = recheck(nsp_dir, mark)
         for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home, bundle, f.get('dir') or mark.get('path') or '')
         rest = dict(mark, files=[x for x in mark.get('files') or [] if not is_sfx(x)])
+        _pad_local(nsp_dir, rest)
         st = stream(nsp_dir, rest, bundle) if rest['files'] else None
         if st is None and rest['files']: download(nsp_dir, rest)
     except _Local: pass

@@ -183,6 +183,7 @@ static int g_bc_cpu;       // non-zero when running on the no-BC path (device la
 static int g_no_bc_cache = -1, g_astc_mode_cache = -1, g_keep_on_cache = -1;
 static int no_bc(void);
 static int astc_mode(void);
+int mtl_lowmem(void);   // low-memory device mode (DM_LOWMEM, below with the pool chunks)
 static NSMutableArray *g_l3_gpu_leaks;
 static int g_nvn_deswz_gpu;
 static id<MTLCommandQueue> g_q;
@@ -1028,6 +1029,24 @@ static void res_top(const char *why) { @autoreleasepool {
 } }
 void mem_census(const char *why);
 void dm_gfx_restop(void) { res_top("DM_CTL restop"); mem_census("DM_CTL restop"); }
+// Low-memory devices (DM_LOWMEM): the residency census early in a run, before the system can end it without a word (hle_nvn.c, every 60 frames). At frames 120, 300 and 900, and once when
+// this process has less than 400 MB left before the system's limit or the system less than 100 MB free: a page-shortage kill gives the game no memory pressure event to log it at
+void mtl_lowmem_tick(unsigned long long frame) {
+    if (!mtl_lowmem()) return;
+    static int low_said;
+    char why[96] = "";
+    if (frame == 120 || frame == 300 || frame == 900) snprintf(why, sizeof why, "low-memory census at frame %llu", frame);
+    else if (!low_said) {
+        unsigned long long avail = ~0ull;
+#if TARGET_OS_IPHONE
+        avail = (unsigned long long)(os_proc_available_memory() >> 20);
+#endif
+        vm_statistics64_data_t vs; mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT; unsigned long long sys_free = ~0ull;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &cnt) == KERN_SUCCESS) sys_free = ((unsigned long long)vs.free_count * vm_page_size) >> 20;
+        if (avail < 400 || sys_free < 100) { low_said = 1; snprintf(why, sizeof why, "low-memory census at frame %llu (%llu MB left to the limit, system free %llu MB)", frame, avail, sys_free); }
+    }
+    if (why[0]) { res_top(why); mem_census(why); }
+}
 void dm_gfx_memtrim(void) { int cur = atomic_load(&g_mp_want); while (cur < 1 && !atomic_compare_exchange_weak(&g_mp_want, &cur, 1)) {} MLOG("DM_CTL memtrim: a memory pressure trim at the next submission's start"); }
 // Going on helps nobody once command buffers keep failing: no frame reaches the window, and each attempt asks the driver to wire more. A host left running like that on a 16 GB Mac took the whole
 // system down, hung for hours and then a kernel panic in IOGPUGroupMemory at 14.7 GB wired. So 32 failures within a minute end the game
@@ -1396,6 +1415,7 @@ static void mtl_init_once(void) {
     }
 #endif
     mem_pressure_start();
+    (void)mtl_lowmem();   // said once, at the start
     g_bc_gpu = [g_dev supportsBCTextureCompression];
     g_bc_cpu = no_bc();
     // On GPUs without native BC support, default BC6H HDR decoding to RGB9E5Float (4 B/px, half the memory of RGBA16F) unless explicitly disabled with DM_BC6H_RGB9E5=0.
@@ -1641,7 +1661,28 @@ void mtl_pool_addressed(const void *mem, uint64_t size) {
 // had 4,243 MB of shared buffers over its 1,507 MB pool and its command buffers failed out of memory on an M1 (issue #877). From 256 MB: Ocarina of Time's render
 // targets live in virtual pools over one 305 MB physical pool, which the raw pool table no longer names (hle_nvn.c tex_bytes_elsewhere); one compute shader still binds a 200 KB
 // storage buffer at an address in it every frame, and that lookup wired all 305 MB on the iPhone 17 (docs/reference/memory.md)
-enum { BIG_MIN = 256u << 20, BIG_S = 16u << 20, BIG_MAX = 32 };
+// Low-memory devices (DM_LOWMEM, on below 5 GB of physical memory) chunk smaller pools too: from 64 MB (DM_NVN_BIG_MIN_MB). A 4 GB iPad Air 4 (A14) running 0100D9A005ED6000 was
+// ended by the system for page shortage three times out of three, with about 2 GB of this process's memory in its residency set and 2.9 to 3.1 GB of the device's memory wired
+// (JetsamEvent: vm-pageshortage); every pool the GPU touched was wired whole. Sparse pool runs keep the 256 MB threshold. BIG_MAX: room for the larger number of chunked pools
+enum { BIG_MIN = 256u << 20, BIG_S = 16u << 20, BIG_MAX = 64 };
+int mtl_lowmem(void) {
+    static int v = -1; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("DM_LOWMEM"); unsigned long long pm = [NSProcessInfo processInfo].physicalMemory;
+        v = e && *e ? atoi(e) != 0 : pm < (5ull << 30);
+        MLOG("low-memory mode (DM_LOWMEM): %s, physical memory %llu MB%s", v ? "on" : "off", pm >> 20, e && *e ? " (set by DM_LOWMEM)" : "");
+    });
+    return v;
+}
+static uint64_t big_min(int sparse_run) {
+    static uint64_t v; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("DM_NVN_BIG_MIN_MB"); long mb = e && *e ? atol(e) : mtl_lowmem() ? 64 : 256; if (mb < 32) mb = 32;
+        v = (uint64_t)mb << 20;
+        if (v != BIG_MIN) MLOG("memory pools of %ld MB or more are in chunks (DM_NVN_BIG_MIN_MB; 256 MB otherwise)", mb);
+    });
+    return sparse_run ? BIG_MIN : v;
+}
 typedef struct { uintptr_t lo, hi, a, b; const void *mem; int *chunk, full, has_chunks; uint32_t flags; } big_pool;   // chunk: stride → g_pools index + 1; full: the whole pool's entry + 1; has_chunks: 1 while any stride chunk exists; flags: NVN memory pool flags (diagnostic)
 static big_pool g_big[BIG_MAX]; static int g_nbig;
 static _Atomic unsigned g_big_chunked_n;   // number of entries in g_big with !full && has_chunks (guards pre-pass promotion checks)
@@ -1723,11 +1764,11 @@ static void pool_new_prep(pool_new *n, const void *mem, uint64_t size, int spars
     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)mem, hi = lo + size;
     *n = (pool_new){mem, size, lo, hi, lo & ~(pg - 1), (hi + pg - 1) & ~(pg - 1), nil, sparse_run, flags};
     if (sparse_run) return;
-    if (size >= BIG_MIN && pool_chunks()) { pthread_mutex_lock(&g_mu); int room = g_nbig < BIG_MAX; pthread_mutex_unlock(&g_mu); if (room) return; }
+    if (size >= big_min(0) && pool_chunks()) { pthread_mutex_lock(&g_mu); int room = g_nbig < BIG_MAX; pthread_mutex_unlock(&g_mu); if (room) return; }
     n->buf = pool_buf_made(mem, size, n->a, n->b);
 }
 static void pool_new_put(pool_new *n) {   // caller holds g_mu
-    if (!n->buf && n->size >= BIG_MIN && pool_chunks() && g_nbig < BIG_MAX) {
+    if (!n->buf && n->size >= big_min(n->sparse_run) && pool_chunks() && g_nbig < BIG_MAX) {
         int *ch = calloc(((n->b - n->a) >> 24) + 1, sizeof *ch); if (!ch) MDIE("pool chunk table");
         g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, 0, n->flags};
         g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_adds++; atomic_fetch_add(&g_big_n, 1);
@@ -5311,6 +5352,112 @@ static void keep_load(NSString *path) {   // optional bc3_keep_rgba8.tsv beside 
     MLOG("BC3 keep table (bc3_keep_rgba8.tsv): %zu textures stay RGBA8 on GPUs without BC%s", cnt, keep_on() ? "" : " (DM_NO_BC_ASTC_KEEP=0: ignored)");
 }
 int nvn_sparse_pool(const void *pool);   // hle_nvn.c
+// BC7 → ASTC 4x4 on low-memory devices without BC (DM_NO_BC_ASTC_BC7=1 / 0; on by default with DM_LOWMEM). BC7 (NVN 0x4d, 0x4e sRGB) is otherwise decompressed to RGBA8, four times
+// its size: an iPad Air 4 (A14, 4 GB) running 0100D9A005ED6000 held 1.6 GB of decoded textures in its residency set, an 8192x8192 BC7 alone 256 MB, and was ended by the system for page
+// shortage. Each BC7 block is decoded, encoded again as a BC3 block (endpoints on the colours' principal axis, then one least-squares fit to the indices chosen) and given to the BC3 →
+// ASTC transcoder: 1 B/px as BC7 takes, at BC3's quality. The kind below sends an upload down the CPU path (pkg_upload_ gast: the GPU path's kernels read BC1-3 only), which makes the BC3
+// blocks there and has the GPU's BC3 → ASTC kernel finish them (b7base); copies and the kernel's absence use the CPU transcoder (nvn_bc2astc_lm)
+enum { NVN_BCA_BC7 = 7 };
+static int bc7_astc_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NO_BC_ASTC_BC7"); int on = e && *e ? atoi(e) != 0 : mtl_lowmem();
+        if (on && no_bc()) MLOG("no BC: BC7 stored as ASTC 4x4 through BC3 (1 B/px, a quarter of decoded RGBA8; DM_NO_BC_ASTC_BC7=0 decodes it)");
+        v = on; }
+    return v && no_bc();
+}
+static int nvn_bc_astc_fmt_lm(uint32_t f, uint32_t *pf, int *kind) {
+    if (nvn_bc_astc_fmt(f, pf, kind)) return 1;
+    if ((f == 0x4d || f == 0x4e) && bc7_astc_on()) { *pf = f == 0x4e ? 186 : 204; *kind = NVN_BCA_BC7; return 1; }
+    return 0;
+}
+static inline int bc3_q(float v, int bits) { int m = (1 << bits) - 1; int q = (int)(v * m / 255.0f + 0.5f); return q < 0 ? 0 : q > m ? m : q; }
+static inline void bc3_565(int c, int out[3]) { int r = c >> 11, g = (c >> 5) & 63, b = c & 31; out[0] = (r << 3) | (r >> 2); out[1] = (g << 2) | (g >> 4); out[2] = (b << 3) | (b >> 2); }
+// The 2-bit indices of 16 texels for endpoints c0, c1 (BC3's colour block always has four colours); returns the squared error
+static uint32_t bc3_pick(const uint8_t *px, int c0, int c1, uint32_t *bits) {
+    int e0[3], e1[3], pal[4][3]; bc3_565(c0, e0); bc3_565(c1, e1);
+    for (int k = 0; k < 3; k++) { pal[0][k] = e0[k]; pal[1][k] = e1[k]; pal[2][k] = (2 * e0[k] + e1[k]) / 3; pal[3][k] = (e0[k] + 2 * e1[k]) / 3; }
+    uint32_t err = 0, b = 0;
+    for (int i = 0; i < 16; i++) {
+        int best = 0, bd = INT_MAX;
+        for (int j = 0; j < 4; j++) { int dr = px[i * 4] - pal[j][0], dg = px[i * 4 + 1] - pal[j][1], db = px[i * 4 + 2] - pal[j][2], d = dr * dr + dg * dg + db * db; if (d < bd) { bd = d; best = j; } }
+        b |= (uint32_t)best << (2 * i); err += (uint32_t)bd;
+    }
+    *bits = b; return err;
+}
+static int bc3_pack(const float c[3]) { return (bc3_q(c[0], 5) << 11) | (bc3_q(c[1], 6) << 5) | bc3_q(c[2], 5); }
+// 16 RGBA8 texels (row-major, 4 bytes each) → one BC3 block
+static void bc3_encode_block(const uint8_t *px, uint8_t out[16]) {
+    int amin = 255, amax = 0;
+    for (int i = 0; i < 16; i++) { int a = px[i * 4 + 3]; if (a < amin) amin = a; if (a > amax) amax = a; }
+    uint64_t ab = 0;
+    if (amax > amin) { int d = amax - amin;   // eight-value mode (a0 > a1): index 0 a0, 1 a1, 2..7 between them from a0 to a1
+        float k = 7.0f / d; for (int i = 0; i < 16; i++) { int l = (int)((px[i * 4 + 3] - amin) * k + 0.5f); ab |= (uint64_t)(l == 7 ? 0 : l == 0 ? 1 : 8 - l) << (3 * i); } }
+    out[0] = (uint8_t)amax; out[1] = (uint8_t)amin; for (int i = 0; i < 6; i++) out[2 + i] = (uint8_t)(ab >> (8 * i));
+    float mean[3] = {0, 0, 0}, cov[6] = {0, 0, 0, 0, 0, 0}, lo[3] = {255, 255, 255}, hi[3] = {0, 0, 0};
+    for (int i = 0; i < 16; i++) for (int k = 0; k < 3; k++) { float v = px[i * 4 + k]; mean[k] += v; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; }
+    for (int k = 0; k < 3; k++) mean[k] /= 16;
+    for (int i = 0; i < 16; i++) { float r = px[i * 4] - mean[0], g = px[i * 4 + 1] - mean[1], b = px[i * 4 + 2] - mean[2];
+        cov[0] += r * r; cov[1] += r * g; cov[2] += r * b; cov[3] += g * g; cov[4] += g * b; cov[5] += b * b; }
+    float ax[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+    for (int it = 0; it < 4; it++) {
+        float n0 = cov[0] * ax[0] + cov[1] * ax[1] + cov[2] * ax[2], n1 = cov[1] * ax[0] + cov[3] * ax[1] + cov[4] * ax[2], n2 = cov[2] * ax[0] + cov[4] * ax[1] + cov[5] * ax[2];
+        float m = fmaxf(fabsf(n0), fmaxf(fabsf(n1), fabsf(n2))); if (m < 1e-6f) break;
+        ax[0] = n0 / m; ax[1] = n1 / m; ax[2] = n2 / m;
+    }
+    float tmin = 1e30f, tmax = -1e30f; int imin = 0, imax = 0;
+    for (int i = 0; i < 16; i++) { float t = (px[i * 4] - mean[0]) * ax[0] + (px[i * 4 + 1] - mean[1]) * ax[1] + (px[i * 4 + 2] - mean[2]) * ax[2];
+        if (t < tmin) { tmin = t; imin = i; } if (t > tmax) { tmax = t; imax = i; } }
+    float e0[3] = {px[imax * 4], px[imax * 4 + 1], px[imax * 4 + 2]}, e1[3] = {px[imin * 4], px[imin * 4 + 1], px[imin * 4 + 2]};
+    int c0 = bc3_pack(e0), c1 = bc3_pack(e1); uint32_t bits, err = bc3_pick(px, c0, c1, &bits);
+    if (err && c0 != c1) {   // least squares: endpoints a (index 0) and b (index 1) for the weights the indices give, w of a per index 1, 0, 2/3, 1/3
+        static const float wa[4] = {1.0f, 0.0f, 2.0f / 3, 1.0f / 3};
+        float A = 0, B = 0, C = 0, X[3] = {0, 0, 0}, Y[3] = {0, 0, 0};
+        for (int i = 0; i < 16; i++) { float w = wa[(bits >> (2 * i)) & 3], v = 1 - w; A += w * w; B += w * v; C += v * v;
+            for (int k = 0; k < 3; k++) { X[k] += w * px[i * 4 + k]; Y[k] += v * px[i * 4 + k]; } }
+        float det = A * C - B * B;
+        if (fabsf(det) > 1e-4f) { float a[3], b[3];
+            for (int k = 0; k < 3; k++) { a[k] = fminf(255, fmaxf(0, (C * X[k] - B * Y[k]) / det)); b[k] = fminf(255, fmaxf(0, (A * Y[k] - B * X[k]) / det)); }
+            int r0 = bc3_pack(a), r1 = bc3_pack(b); uint32_t rbits, rerr = bc3_pick(px, r0, r1, &rbits);
+            if (rerr < err) { c0 = r0; c1 = r1; bits = rbits; err = rerr; } }
+    }
+    if (c0 < c1) { int t = c0; c0 = c1; c1 = t; bits ^= 0x55555555u; }   // c0 > c1 as BC1 decoders expect of four colours: indices 0 ↔ 1, 2 ↔ 3
+    if (c0 == c1) bits = 0;
+    out[8] = (uint8_t)c0; out[9] = (uint8_t)(c0 >> 8); out[10] = (uint8_t)c1; out[11] = (uint8_t)(c1 >> 8);
+    out[12] = (uint8_t)bits; out[13] = (uint8_t)(bits >> 8); out[14] = (uint8_t)(bits >> 16); out[15] = (uint8_t)(bits >> 24);
+}
+// Block rows [by0, by1) of a w x h BC7 region (src: pitch bytes per block row) as BC3 blocks, or as ASTC 4x4 through the CPU transcoder (astc), into dst (dpitch bytes per block row).
+// A texel past the region's edge takes the nearest one inside
+static void bc7_rows(uint32_t f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint8_t *dst, size_t dpitch, uint32_t by0, uint32_t by1, int astc) {
+    uint32_t nbx = (w + 3) / 4;
+    for (uint32_t by = by0; by < by1; by++) for (uint32_t bx = 0; bx < nbx; bx++) {
+        uint8_t px[64], fill[64], bc3[16], *o = dst + by * dpitch + (size_t)bx * 16;
+        nvn_bc_decode(f, src + by * pitch + (size_t)bx * 16, 16, 4, 4, px, 16);
+        uint32_t vw = MIN(4u, w - bx * 4), vh = MIN(4u, h - by * 4);
+        const uint8_t *p = px;
+        if (vw < 4 || vh < 4) { for (uint32_t y = 0; y < 4; y++) for (uint32_t x = 0; x < 4; x++) memcpy(fill + (y * 4 + x) * 4, px + ((MIN(y, vh - 1)) * 4 + MIN(x, vw - 1)) * 4, 4); p = fill; }
+        bc3_encode_block(p, astc ? bc3 : o);
+        if (astc) nvn_bc2astc_block(NVN_BCA_BC3, bc3, o);
+    }
+}
+static void bc7_par(uint32_t f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint8_t *dst, size_t dpitch, int astc) {
+    if (!w || !h) return;
+    uint32_t nbx = (w + 3) / 4, nby = (h + 3) / 4;
+    if ((uint64_t)nbx * nby < 4096) { bc7_rows(f, src, pitch, w, h, dst, dpitch, 0, nby, astc); return; }
+    uint32_t step = MAX(1u, 2048u / nbx); size_t jobs = (nby + step - 1) / step;   // about 2048 blocks a job, across the CPU's cores (the workers share nothing they write)
+    dispatch_apply(jobs, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t j) {
+        uint32_t a = (uint32_t)j * step; bc7_rows(f, src, pitch, w, h, dst, dpitch, a, MIN(nby, a + step), astc); });
+}
+// The upload's way (pkg_upload_): BC3 blocks the GPU's BC3 → ASTC kernel takes (bca), 1.5 to 3 us a block less CPU than its transcoder on the CPU (bc7_par astc), where an 8192x8192 BC7 has 4 M blocks
+static void bc7_to_bc3(uint32_t f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint8_t *dst, size_t dpitch) { bc7_par(f, src, pitch, w, h, dst, dpitch, 0); }
+static int nvn_bc2astc_lm(uint32_t f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint8_t *dst, size_t dpitch) {
+    uint32_t pf; int kind;
+    if (!nvn_bc_astc_fmt_lm(f, &pf, &kind)) return -1;
+    if (kind != NVN_BCA_BC7) return nvn_bc2astc(f, src, pitch, w, h, dst, dpitch);
+    bc7_par(f, src, pitch, w, h, dst, dpitch, 1);
+    return 0;
+}
+#define nvn_bc_astc_fmt nvn_bc_astc_fmt_lm   // from here on in this file: BC7 is one of the transcoded formats when bc7_astc_on
+#define nvn_bc2astc nvn_bc2astc_lm
 // Whether this texture is stored as ASTC 4x4 instead of RGBA8; *pf receives the Metal format.
 static int bc_astc(const tex_t *t, uint32_t *pf) {
     if (!no_bc()) return 0;
@@ -6359,7 +6506,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     g_bp_up_bytes += total;
     void *mb; uint64_t mo;
     int gdec = unp && !sparse && t->d.target != 2 && bcd_fmt(t->d.format) && bcd_pso() != nil;
-    int gast = astc && !sparse && bca_pso() != nil;
+    int gast = astc && !sparse && akind != NVN_BCA_BC7 && bca_pso() != nil;   // BC7 (bc7_astc_on): the CPU path makes BC3 blocks of it for the kernel (b7base)
     size_t ctotal = 0, abase = 0, atotal = 0;
     if (gast) {
         for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
@@ -6499,7 +6646,11 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         sp_store_wait(t); nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size); src = part;
     }
     up_begin();
-    id<MTLBuffer> stg = [g_dev newBufferWithLength:total ? total : 16 options:MTLResourceStorageModeShared];
+    // BC7 stored as ASTC (bc7_astc_on): the CPU writes BC3 blocks past the ASTC ones (b7base) and the GPU's BC3 → ASTC kernel writes the ASTC blocks in the upload batch (up_flush),
+    // as the GPU path does for BC1-3 (gast). Without the kernel, the CPU transcodes them itself (nvn_bc2astc)
+    size_t b7base = akind == NVN_BCA_BC7 && bca_pso() != nil ? (total + 255u) & ~(size_t)255u : 0;
+    if (b7base && b7base + total > UINT32_MAX) b7base = 0;
+    id<MTLBuffer> stg = [g_dev newBufferWithLength:(b7base ? b7base + total : total) ? (b7base ? b7base + total : total) : 16 options:MTLResourceStorageModeShared];
     res_add(stg); [g_up_keep addObject:stg];
     size_t off = 0;
     int zb = zblock_on() && t->d.format >= 0x79 && t->d.format <= 0x94; if (zb) { g_zb_ser = t->serial; g_zb_n = (int)MIN(d.mipmapLevelCount, 16u); memset(g_zb, 0, sizeof g_zb); memset(g_zb_tot, 0, sizeof g_zb_tot); }
@@ -6516,6 +6667,17 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                 if (bc_need > bc_tmp_sz) { free(bc_tmp); bc_tmp = malloc(bc_need); bc_tmp_sz = bc_need; if (!bc_tmp) MDIE("BC->ASTC scratch of %zu bytes failed", bc_need); }
                 if (nvn_deswizzle(&t->d, sl, y, src, bc_tmp, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
                 size_t ap = (size_t)((w + 3) / 4) * 16, arows = (h + 3) / 4;
+                size_t qoff = 0; id<MTLBuffer> q = b7base ? up_param_alloc(&qoff) : nil;
+                if (q) {   // BC7: BC3 blocks at b7base + off, made ASTC at off by the kernel
+                    bc7_to_bc3((uint32_t)t->d.format, bc_tmp, pitch, w, h, (uint8_t *)stg.contents + b7base + off, ap);
+                    uint32_t nbx = (w + 3) / 4, nby = (h + 3) / 4, *pp = (uint32_t *)((uint8_t *)q.contents + qoff);
+                    pp[0] = (uint32_t)(b7base + off); pp[1] = (uint32_t)ap; pp[2] = (uint32_t)off; pp[3] = nbx * 16; pp[4] = nbx; pp[5] = nby; pp[6] = NVN_BCA_BC3;
+                    if (g_nup_asts == g_up_astcap) {
+                        g_up_astcap = g_up_astcap ? g_up_astcap * 2 : 256;
+                        g_up_asts = realloc_or_die(g_up_asts, g_up_astcap * sizeof *g_up_asts, "the GPU BC->ASTC transcode jobs");
+                    }
+                    g_up_asts[g_nup_asts++] = (up_ast){stg, q, qoff, nbx, nby};
+                } else
                 nvn_bc2astc((uint32_t)t->d.format, bc_tmp, pitch, w, h, (uint8_t *)stg.contents + off, ap);
                 up_blit_add(stg, off, ap, ap * arows, MTLSizeMake(w, h, 1), mt, y, l);
                 off += ap * arows;

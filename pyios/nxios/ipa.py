@@ -165,7 +165,14 @@ def _explain_missing_base(b):
     def scan_nsps(nsp_dir, contents_of, want=None):
         seen = {}
         def co(paths):
-            r = contents_of(paths); seen.update(r); return r
+            r = contents_of(paths)
+            short = [q for q, m in r.items() if isinstance(m, str) and 'lies outside the package payload' in m]
+            if short:   # 太鼓达人的 DLC：只缺了末尾的证书。对引擎读的这个文件本身补齐，再读一次
+                from nxios import pan
+                print(f'{len(short)} 个游戏文件比文件表说的短：', flush=True)
+                again = [q for q in short if pan.pad_package(str(q))]
+                if again: r.update(contents_of(again))
+            seen.update(r); return r
         try: return scan(nsp_dir, co, want)
         except b.BuildError as e:
             if 'no base game' in str(e):

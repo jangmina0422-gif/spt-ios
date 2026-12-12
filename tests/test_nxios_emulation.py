@@ -169,6 +169,26 @@ sys.exit(3)
           f'heap {cap:#x}, alias {hg.get("mem_alias")}')
     before = open(os.path.join(hp, 'game.tsv')).read()
     check('the next conversion keeps it (stamped as checked)', eng.heap_checked(gamemod.Game(hp)) and ipa._size_heap(eng, gamemod.Game(hp)).get('mem_alias') == hg.get('mem_alias'), before[-200:])
+    # ---- a DLC short of its trailing certificate (Taiko no Tatsujin): the scan pads the file it read and reads it again ----
+    import struct as _st
+    def _pfs(entries):
+        names = b''.join(n.encode() + b'\0' for n, _ in entries); names += b'\0' * (-len(names) % 16)
+        tab, off, no = b'', 0, 0
+        for n, sz in entries: tab += _st.pack('<QQII', off, sz, no, 0); off += sz; no += len(n) + 1
+        return b'PFS0' + _st.pack('<II', len(entries), len(names)) + b'\0' * 4 + tab + names + b'\0' * off
+    S = os.path.join(W, 'scan'); os.makedirs(S)
+    open(os.path.join(S, 'base.nsp'), 'wb').write(_pfs([('a.nca', 100)]))
+    dlc = _pfs([('a.nca', 1000), ('b.cnmt.nca', 300), ('c.tik', 704), ('c.cert', 1792)]); open(os.path.join(S, '[DLC]炎.nsp'), 'wb').write(dlc[:-6])
+    calls = []
+    def fake_contents(paths):
+        calls.append(sorted(p.name for p in paths)); out = {}
+        for p in paths:
+            if p.name == 'base.nsp': out[p] = [('Application', 0x0100D9A005ED6000, 0)]
+            elif p.stat().st_size < len(dlc): out[p] = f'{p.name}: PFS0 entry 3 lies outside the package payload (offset 2004, size 1792, available {p.stat().st_size - 144})'
+            else: out[p] = [('AddOnContent', 0x0100D9A005ED7001, 0)]
+        return out
+    app, fam = eng.scan_nsps(_P(S), fake_contents)
+    check('a DLC short of its certificate is padded where the engine read it and counted (Taiko no Tatsujin)', len(fam['dlc']) == 1 and calls[-1] == ['[DLC]炎.nsp'], f'{calls} {fam["dlc"]}')
     check('a version asked for is the engine\'s own check (no move)', not os.path.exists(prof + '.旧-v0-2') and
           eng.provisional_version({'v0', 'v262144'}, {'v0': {}}, 'v0', prof) == 'v0')
 finally:

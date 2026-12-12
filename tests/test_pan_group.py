@@ -160,6 +160,17 @@ try:
     check('a package already on the iPad, short of its certificate: zeros appended; one short into its ticket left', os.path.getsize(os.path.join(L, 'x.nsp')) == len(whole)
           and open(os.path.join(L, 'x.nsp'), 'rb').read() == whole[:cut] + bytes(len(whole) - cut) and os.path.getsize(os.path.join(L, 'y.nsp')) == len(whole) - 2000)
 finally: shutil.rmtree(L, ignore_errors=True)
+L = tempfile.mkdtemp(prefix='pan-pad2-')
+try:   # the engine found it short: the file it reads is padded (a streaming shell grows, past the cloud file reads as zeros) and read again
+    sh = os.path.join(L, '[DLC]炎.nsp'); open(sh, 'wb').write(whole[:cut])
+    pan.VFS = pan.Vfs(None); pan.VFS.add('[DLC]炎.nsp', 'd1', cut); pan.VFS._read = lambda rel, src, off, n: whole[off:off + n]   # the cloud's bytes
+    open(sh, 'wb').truncate(cut)   # a shell: zeros on disk
+    ok1 = pan.pad_package(sh) and os.path.getsize(sh) == len(whole) and pan.VFS.vsize.get('[DLC]炎.nsp') == len(whole)
+    pan.VFS.close(); pan.VFS = None
+    loc = os.path.join(L, 'y.nsp'); open(loc, 'wb').write(whole[:len(whole) - 2000])
+    ok2 = not pan.pad_package(loc) and os.path.getsize(loc) == len(whole) - 2000
+    check('the file the engine read is padded and read again; one cut into its ticket is reported', ok1 and ok2, (ok1, ok2))
+finally: shutil.rmtree(L, ignore_errors=True)
 v = pan.Vfs(None); v.add('炎.nsp', 'd1', cut); v.vsize['炎.nsp'] = len(whole)
 v._read = lambda rel, src, off, n: whole[off:off + n] if off + n <= cut else (_ for _ in ()).throw(AssertionError('read past the real file'))
 c = socket.create_connection(('127.0.0.1', v.port)); fr = c.makefile('rb')

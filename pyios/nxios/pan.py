@@ -1067,6 +1067,38 @@ def _drop_shells(nsp_dir):
     except OSError: pass
 
 
+VFS = None   # 这次边读边转的 Vfs（ipa.py 在引擎说某个包太短时补齐它：pad_package）
+
+
+def pad_package(p):
+    """引擎说 p 太短（PFS0 entry … lies outside the package payload）时调用：对引擎读的这个文件本身再看一次文件头，
+    缺的只是解包用不到的部分就补齐（边读边转的空壳：放大空壳、多出来的读成 0；本机 64 MB 以内的文件：末尾补 0），返回 True；补不了就在日志里写清楚文件头里是什么"""
+    import struct
+    name = os.path.basename(p)
+    vfs = VFS if VFS is not None and not VFS.closed and name in VFS.files else None
+    try:
+        size = os.path.getsize(p)
+        if vfs: src = vfs.files[name]; head = vfs._read(name, src, 0, min(src[1], 0x8000))   # 边读边转的空壳：文件头直接从云盘读（本 App 自己读空壳不一定经过 nxvfs）
+        else:
+            with open(p, 'rb') as o: head = o.read(0x8000)
+    except Exception as e: say(f'  {name}：读不了（{type(e).__name__}: {e}）'); return False
+    v, why = _pfs_check(head, size)
+    if not v:
+        info = ''
+        if len(head) >= 16 and head[:4] == b'PFS0':
+            count, strings = struct.unpack_from('<II', head, 4); hs = 16 + 24 * count + strings
+            ends = [hs + sum(struct.unpack_from('<QQ', head, 16 + 24 * i)) for i in range(min(count, 64)) if 16 + 24 * i + 16 <= len(head)]
+            info = f'PFS0 {count} 项、文件表 {hs} 字节、最后一项到 {max(ends, default=0)}'
+        else: info = f'开头是 {head[:16].hex()}'
+        say(f'  {name}：补不了（{why or "文件头里看不出少了什么"}；文件 {size} 字节，{info}，' + (f'边读边转，网盘里 {vfs.files[name][1]} 字节' if vfs else '本机文件') + '）')
+        return False
+    if vfs: vfs.vsize[name] = v
+    elif v > 64 << 20: say(f'  {name}：缺的只是解包用不到的部分，但文件太大（{v / 2**20:.0f} MB），没在本机补'); return False
+    with open(p, 'r+b') as o: o.truncate(v)
+    say(f'  {name}：末尾缺的只是解包用不到的部分（证书等），补齐 {v - size} 字节后重读')
+    return True
+
+
 class Stream:
     def __init__(self, vfs, lib): self.vfs, self.lib = vfs, lib
 
@@ -1135,7 +1167,8 @@ def stream(nsp_dir, mark, bundle):
     if lib is None: return None
     todo = [f for f in mark.get('files') or [] if not _done(nsp_dir, f)]
     if not todo: return None   # 都已经在本机了
-    vfs = Vfs(os.path.join(nsp_dir, CACHE_DIR)); names = []
+    global VFS
+    vfs = VFS = Vfs(os.path.join(nsp_dir, CACHE_DIR)); names = []
     pads, notes = _pfs_pads(todo)
     try:
         for f in todo:

@@ -4,6 +4,8 @@
 #   · threads inherit the process of the thread that created them, so a script's worker threads write to its pipes and read its environment.
 # What a real process has and this does not: its own sys.modules (a module imported by two scripts is one object), its own working directory (os.chdir is global: scripts here use
 # absolute paths), os._exit (would end the app), and kill (a thread cannot be stopped: terminate / kill only mark the process).
+# exec (os.execv / os.execve) is emulated: the emulated process goes on as the new program, with its pid and group (patch_nso.py runs itself again with DM_PATCH_FRONT).
+# os.getpid gives an emulated process its own number, so the scripts' temporary file names (path + pid) differ between processes that run at the same time.
 # Process groups: an emulated process is in its creator's group, or leads its own with start_new_session (proc_group.py: patch_nso.py's rewrites); os.killpg / os.kill /
 # os.getpgid answer for the emulated ones from LIVE. Their numbers start above iOS's largest pid (99999), so they never name a real process: with numbers from 20000,
 # proc_group asked the system about group 20029, found another app's (EPERM: "still there") and failed the rewrite as if patch_nso.py had left a process running.
@@ -75,6 +77,9 @@ class _Argv(collections.abc.MutableSequence):   # not a list subclass: C code re
     def __repr__(self): return repr(self._l())
     def __eq__(self, o): return list(self._l()) == list(o)
     def __add__(self, o): return list(self._l()) + list(o)
+    def __radd__(self, o): return list(o) + list(self._l())   # [sys.executable] + sys.argv (patch_nso.py's exec): list.__add__ takes only lists
+    def __mul__(self, n): return list(self._l()) * n
+    __rmul__ = __mul__
     def copy(self): return list(self._l())
 
 
@@ -136,6 +141,31 @@ def run_python(proc):
         with open(script, 'rb') as f: code = compile(f.read(), script, 'exec')
         exec(code, {'__name__': '__main__', '__file__': script, '__cached__': None, '__package__': None, '__spec__': None, '__builtins__': builtins})
     return 0
+
+
+class _Exec(BaseException):
+    """os.execv / os.execve (and the os.exec* functions built on them) in an emulated process: the process goes on as the new program, with the same pid and group.
+    patch_nso.py runs itself again this way when a big code module's patch area does not fit (DM_PATCH_FRONT); in the app the real call would fail (no exec on iOS),
+    or replace the converter itself. A BaseException, like SystemExit, so a script's "except Exception" lets it through to Popen._main"""
+    def __init__(self, path, argv, env): self.path, self.argv, self.env = path, argv, env
+
+
+def _execve(path, args, env):
+    if current() is ROOT: return _real_execve(path, args, env)
+    raise _Exec(os.fsdecode(path), [os.fsdecode(a) for a in args], {os.fsdecode(k): os.fsdecode(v) for k, v in dict(env).items()})
+
+
+def _execv(path, args):
+    if current() is ROOT: return _real_execv(path, args)
+    raise _Exec(os.fsdecode(path), [os.fsdecode(a) for a in args], dict(current().env))
+
+
+def _getpid():   # an emulated process's own number (os.kill / os.killpg know it); the app's for the app's own threads. Scripts name temporary files with it:
+    p = current()   # with the app's pid for all, two of them writing the same file at once would take the same temporary name
+    return _real_getpid() if p is ROOT else p.pid
+
+
+_real_execve, _real_execv, _real_getpid = os.execve, os.execv, os.getpid
 
 
 def _exit_code(e):
@@ -201,12 +231,22 @@ class Popen:
 
     def _main(self, h):
         _tls.proc = self.proc
-        try: rc = h(self.proc)
-        except SystemExit as e: rc = _exit_code(e)
-        except BaseException:
-            try: traceback.print_exc(file=self.proc.err if self.proc.err is not None else sys.__stderr__)
-            except Exception: pass
-            rc = 1
+        while True:
+            try: rc = h(self.proc)
+            except _Exec as x:   # the same process, now the new program (atexit handlers do not run on exec)
+                for st in (self.proc.out, self.proc.err):
+                    try: st is not None and st.flush()
+                    except Exception: pass
+                self.proc.argv, self.proc.env, self.proc.atexit = x.argv, x.env, []
+                h = handler_for(x.path)
+                if h is not None: continue
+                print(f'nxios: exec {x.path}: no handler for it', file=self.proc.err if self.proc.err is not None else sys.__stderr__); rc = 127
+            except SystemExit as e: rc = _exit_code(e)
+            except BaseException:
+                try: traceback.print_exc(file=self.proc.err if self.proc.err is not None else sys.__stderr__)
+                except Exception: pass
+                rc = 1
+            break
         for fn, a, k in reversed(self.proc.atexit):   # what the script registered with atexit: a real process runs it as it exits
             try: fn(*a, **k)
             except BaseException:
@@ -227,14 +267,14 @@ class Popen:
 
     def communicate(self, input=None, timeout=None):
         res = {}
+        def rd(name, f): res[name] = f.read()
+        ts = [threading.Thread(target=rd, args=(n, f)) for n, f in (('out', self.stdout), ('err', self.stderr)) if f is not None]
+        for t in ts: t.start()   # the output is read while the input goes in: a program that answers before it has read all its input would otherwise fill both pipes and wait forever
         if self.stdin is not None:   # what the caller gives goes in, then the end of the input
             try:
                 if input is not None: self.stdin.write(input)
                 self.stdin.close()
             except (BrokenPipeError, ValueError): pass
-        def rd(name, f): res[name] = f.read()
-        ts = [threading.Thread(target=rd, args=(n, f)) for n, f in (('out', self.stdout), ('err', self.stderr)) if f is not None]
-        for t in ts: t.start()
         t0 = time.monotonic()
         for t in ts: t.join(None if timeout is None else max(0, timeout - (time.monotonic() - t0)))
         self.wait(None if timeout is None else max(0, timeout - (time.monotonic() - t0)))
@@ -330,6 +370,7 @@ def install(bin_dir=None):
     os.environ = _Environ()
     subprocess.Popen = Popen
     os.killpg, os.kill, os.getpgid = _killpg, _kill, _getpgid   # the emulated processes' groups (header)
+    os.execve, os.execv, os.getpid = _execve, _execv, _getpid   # exec: the same process goes on as the new program; getpid: the process's own number
     # atexit: a script's handlers run when its process (thread) ends; the app's own stay with Python's atexit
     import atexit
     _reg, _unreg = atexit.register, atexit.unregister

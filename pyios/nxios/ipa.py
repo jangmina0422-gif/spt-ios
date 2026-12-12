@@ -39,11 +39,32 @@ def _fast_threads():
     cf.ThreadPoolExecutor.__init__ = init
 
 
+def _fresh_engine(rt):
+    """Every conversion starts with the engine's modules imported afresh. nxios.proc shares sys.modules between the emulated processes, and the app's Python lives on
+    from one conversion to the next, so a module imported for one game kept what it read then: dmsh_facts.py and tbdr_budget.py take the game's tables at import
+    (DM_GAME), so the next game in the same app session would have used the first game's; own_compilers.py's check_tools stayed in tool_lock and broke the next
+    setup (TypeError: check_tools() takes 0 positional arguments). Within one conversion the scripts still share modules, as before. → how many were dropped"""
+    s2 = os.path.join(str(rt), 's2')
+    bases = tuple({os.path.abspath(s2) + os.sep, os.path.realpath(s2) + os.sep})   # as imported (sys.path holds rt's own spelling) and resolved (/var → /private/var)
+    gone = 0
+    for name, m in list(sys.modules.items()):
+        f = getattr(m, '__file__', None)
+        if not isinstance(f, str) or not f.endswith(('.py', '.pyc')): continue
+        try: paths = (os.path.abspath(f), os.path.realpath(f))
+        except (OSError, ValueError): continue
+        if any(x.startswith(bases) for x in paths): del sys.modules[name]; gone += 1
+    if gone:
+        import importlib; importlib.invalidate_caches()
+    return gone
+
+
 def setup(rt, dylibs=None, kit=None, nxcc=None):
     """dylibs: {'nx_extract': fn, 'dmsh_xlate': fn, 'spirv-cross': fn}, each fn(argc, argv, out_fd, err_fd) (ctypes); without one, NXIOS_EXEC_<TOOL> names an executable.
     kit: the host kit folder (default rt/hostkit); nxcc: the path of nxcc.dylib (the compiler the host is built with on the device)"""
     global RT, REPO
     RT = Path(rt); REPO = RT / 's2' / 'nxnative'
+    gone = _fresh_engine(rt)
+    if gone: print(f'nxios: the engine\'s modules imported afresh for this conversion ({gone} from the last one dropped)', flush=True)
     proc.install(bin_dir=str(RT / 'bin'))
     xlate = REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
     extract = REPO / 'dm/tools/nx_extract_bin/nx_extract'

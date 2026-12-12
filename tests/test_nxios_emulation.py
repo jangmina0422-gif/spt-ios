@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# The iPhone's process emulation (nxios.proc, nxios.tools) under the engine's own code, on a Linux or Mac test bed: what each game so far needed, so a
+# new game does not find the same kind of gap again.
+#   conversions in one app session: a fresh import of the engine (dmsh_facts reads the game's table at import), tool_lock's own check kept
+#   exec: patch_nso.py restarts itself with os.execve (a game whose code needs a far front); getpid: each process its own number
+#   process groups: proc_group.run_parallel / Group (straggler check) with emulated pids
+#   commands: zstd -d -c (shader_split.py nlg4_unzs), clang++ (lzham.py: an error, not a crash), xattr -p, communicate with large input and output
+# python3.14 tests/test_nxios_emulation.py   (3.14: compression.zstd, as the app's Python)
+import os, shutil, subprocess, sys, tempfile, threading
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENGINE = os.path.join(ROOT, 'upstream', 'nxnative')
+sys.path[:0] = [os.path.join(ROOT, 'pyios'), os.path.join(ENGINE, 'dm', 'tools')]
+from nxios import proc, ipa, tools   # noqa: E402,F401  (tools registers the command handlers)
+proc.install()
+fails = []
+
+
+def check(name, cond, extra=''):
+    print(('ok   ' if cond else 'FAIL ') + name + (f'  ({extra})' if extra else ''), flush=True)
+    if not cond: fails.append(name)
+
+
+W = tempfile.mkdtemp(prefix='nxios-emu-')
+try:
+    # ---- two conversions in one app session read each one's own game ----
+    RT = os.path.join(W, 'rt'); os.makedirs(os.path.join(RT, 's2'))
+    os.symlink(ENGINE, os.path.join(RT, 's2', 'nxnative'))   # a link, as a test bed may have: the purge matches the real path too
+    T = os.path.join(RT, 's2', 'nxnative', 'dm', 'gfx', 'tools'); sys.path.insert(0, T)
+    games = sorted(g for g in os.listdir(os.path.join(ENGINE, 'dm', 'games')) if len(g) == 16)[:2]
+    if len(games) == 2:
+        os.environ['DM_GAME'] = games[0]
+        import dmsh_facts; a = dmsh_facts.TABLE
+        os.environ['DM_GAME'] = games[1]
+        dropped = ipa._fresh_engine(RT)
+        import dmsh_facts; b = dmsh_facts.TABLE   # noqa: F811
+        check('a second conversion imports the engine afresh', dropped > 0 and a != b, f'{dropped} modules dropped')
+    else: print('skip: fewer than two games in dm/games')
+
+    # ---- exec: the same process, now the new program ----
+    again = os.path.join(W, 'again.py')
+    with open(again, 'w') as f: f.write(r'''
+import os, sys
+if os.environ.get('AGAIN') != '1':
+    print('first', os.getpid(), flush=True)
+    os.execve(sys.executable, [sys.executable] + sys.argv, dict(os.environ, AGAIN='1'))
+    print('BAD: exec returned')
+print('second', os.getpid(), *sys.argv[1:], flush=True)
+sys.exit(3)
+''')
+    r = subprocess.run([sys.executable, again, 'x', 'y'], capture_output=True, text=True)
+    lines = r.stdout.split('\n')
+    check('os.execve restarts the emulated process (patch_nso.py)', r.returncode == 3 and len(lines) >= 2 and lines[0].split()[0] == 'first' and lines[1].split()[2:] == ['x', 'y']
+          and lines[0].split()[1] == lines[1].split()[1], repr(r.stdout + r.stderr)[-300:])
+    check('an emulated process has its own pid', int(lines[0].split()[1]) >= proc.BASE, lines[0])
+    check('the app keeps its real pid', os.getpid() == proc._real_getpid())
+    r = subprocess.run([sys.executable, '-c', 'import sys; print(([sys.executable] + sys.argv)[1:], (sys.argv * 2)[1:])', 'q'], capture_output=True, text=True)
+    check('sys.argv adds and repeats like a list', r.stdout.strip() == "['-c', 'q'] ['q', '-c', 'q']", r.stdout + r.stderr)
+
+    # ---- process groups ----
+    import proc_group, signal
+    done = []
+    proc_group.run_parallel(['a', 'b', 'c'], 2, lambda it: [sys.executable, '-c', f'print("job {it}")'], lambda it: os.path.join(W, f'log-{it}.txt'),
+                            on_done=done.append)   # on_done(number of jobs finished)
+    logs = [open(os.path.join(W, f'log-{it}.txt')).read().strip() for it in 'abc']
+    check('proc_group.run_parallel runs every job', sorted(done) == [1, 2, 3] and logs == ['job a', 'job b', 'job c'], f'{done} {logs}')
+    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.3)'], start_new_session=True)
+    os.killpg(p.pid, 0); same = os.getpgid(p.pid) == p.pid; p.wait()
+    try: os.killpg(p.pid, 0); gone = False
+    except ProcessLookupError: gone = True
+    check('an emulated process group lives as long as its process', same and gone)
+    with proc_group.Group([sys.executable, '-c', 'import subprocess,sys; subprocess.Popen([sys.executable,"-c","import time; time.sleep(1)"])'], grace=0.2, drain=0.3) as g:
+        g.finish()
+    check('a straggler is still found', bool(g.stragglers))
+
+    # ---- commands ----
+    try:
+        from compression import zstd as z
+        raw = os.urandom(1000) * 300
+        frames = z.compress(raw[:150000]) + z.compress(raw[150000:])
+        out = subprocess.run(['zstd', '-d', '-c', '-q'], input=frames, capture_output=True, check=True).stdout
+        check('zstd -d -c: frames on standard input (shader_split.py)', out == raw, f'{len(out)} bytes')
+        src = os.path.join(W, 'x.bin'); open(src, 'wb').write(raw)
+        subprocess.run(['zstd', '-q', '-19', src], check=True); os.remove(src)
+        subprocess.run(['zstd', '-d', '-q', src + '.zst'], check=True)
+        check('zstd file to file', open(src, 'rb').read() == raw)
+    except ImportError: print('skip: no compression.zstd (Python 3.14 has it)')
+    sys.path.insert(0, os.path.join(ENGINE, 'dm', 'gfx', 'tools'))
+    import lzham
+    old_tmp = tempfile.tempdir; tempfile.tempdir = os.path.join(W, 'tmp'); os.makedirs(tempfile.tempdir)
+    try: lzham._build_dylib(); err = None
+    except ValueError as e: err = str(e)
+    except BaseException as e: err = f'{type(e).__name__}: {e}'
+    finally: tempfile.tempdir = old_tmp
+    check('lzham: no compiler is an error the caller handles (ValueError), not a crash', err is not None and not err.startswith(('FileNotFoundError', 'OSError')), err)
+    r = subprocess.run(['xattr', '-p', 'user.nxios-none', W], capture_output=True, text=True)
+    check('xattr -p: a missing attribute is rc 1 (romfs_image.py keeps the name)', r.returncode == 1, r.stderr.strip())
+    big = os.urandom(1 << 20)
+    res = {}
+    t = threading.Thread(target=lambda: res.update(r=subprocess.run(['zstd', '-q', '-c', '-1'], input=big, capture_output=True)), daemon=True); t.start(); t.join(30)
+    check('communicate: 1 MB in and out without a deadlock', not t.is_alive() and res['r'].returncode == 0)
+    try: subprocess.run(['nxios-no-such-program']); missing = False
+    except FileNotFoundError: missing = True
+    check('an unknown program is FileNotFoundError, as on a Mac', missing)
+finally:
+    shutil.rmtree(W, ignore_errors=True)
+
+print(f'{len(fails)} failed: {fails}' if fails else 'all passed')
+sys.exit(1 if fails else 0)

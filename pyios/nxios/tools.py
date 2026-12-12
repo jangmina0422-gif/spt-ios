@@ -3,8 +3,9 @@
 #     so every library file holds source; the host compiles it on the device (dm/gfx/nvn/mtl_srclib.m). The record and the versions say so, so no cache mixes them with real libraries.
 #   nx_extract, dmsh_xlate, spirv-cross: C entry points of the app's dylibs (configure()); on a test bed, real executables.
 #   dotnet build nx_extract: nothing to build (the tool is in nxtools.dylib): a placeholder file where the script looks for the executable.
+#   zstd: Python's compression.zstd. xattr -p: the attribute, by getxattr. clang / cc / gcc: no compiler on an iPhone, an error (rc 1) the caller reports.
 #   which, sysctl, xcodebuild -version: what the scripts ask. sysctl says no Apple silicon Mac: the steps that boot the game in a Mac host are skipped or refused.
-import ctypes, os, shutil, subprocess, sys, tempfile, threading
+import ctypes, os, re, shutil, subprocess, sys, tempfile, threading
 from .proc import tool, current, _which
 
 METAL_VERSION = 'Apple metal version nxios-msl (MSL source kept, compiled on the device by Metal)'
@@ -101,9 +102,82 @@ def dotnet(p):
     _err(p, f'nxios dotnet: {a} is not available'); return 1
 
 
-@tool('make', 'xcodegen', 'zstd', 'sips', 'glslangValidator', 'bash')
+@tool('make', 'xcodegen', 'sips', 'glslangValidator', 'bash')
 def unavailable(p):
     _err(p, f'nxios: {os.path.basename(p.argv[0])} is not available on the iPhone ({" ".join(p.argv[1:])[:200]})'); return 127
+
+
+@tool('clang', 'clang++', 'cc', 'c++', 'gcc', 'g++')
+def compiler(p):   # a tool that builds a helper library at run time (lzham.py) and loads it: iOS loads no library made on the device, so the build fails as a compiler error would (rc 1), which the caller reports, not as a missing program
+    if p.argv[1:2] in (['--version'], ['-v']): _say(p, 'nxios: no C compiler on the iPhone'); return 1
+    _err(p, f'nxios: {os.path.basename(p.argv[0])}: no C compiler on the iPhone (iOS does not load a library built on the device)'); return 1
+
+
+def _bytes_out(p, b):   # binary data on the process's standard output (a pipe's writer is text: its buffer takes bytes)
+    s = p.out or sys.__stdout__
+    s.flush(); s.buffer.write(b); s.buffer.flush()
+
+
+@tool('zstd', 'unzstd', 'zstdcat')
+def zstd(p):   # the zstd command, by Python's compression.zstd (shader_split.py nlg4_unzs: zstd -d -c -q with the frames on standard input)
+    from compression import zstd as z
+    name = os.path.basename(p.argv[0]); a = p.argv[1:]
+    dec, to_out, out, level, files = name != 'zstd', name == 'zstdcat', None, 3, []
+    i = 0
+    while i < len(a):
+        x = a[i]; i += 1
+        if x == '--': files += a[i:]; break
+        if x in ('-d', '--decompress', '--uncompress'): dec = True
+        elif x in ('-z', '--compress'): dec = False
+        elif x in ('-c', '--stdout'): to_out = True
+        elif x == '-o': out = a[i]; i += 1
+        elif x in ('-V', '--version'): _say(p, f'*** zstd command line interface (nxios, libzstd {z.zstd_version}) ***'); return 0
+        elif re.fullmatch(r'-[0-9]+', x): level = int(x[1:])
+        elif x == '-' or not x.startswith('-'): files.append(x)
+        elif re.fullmatch(r'-[cdfkqvz]+', x):   # combined short flags (-dcq)
+            dec = dec or 'd' in x and 'z' not in x; to_out = to_out or 'c' in x
+        # other options (-q, -f, -k, --rm, -T#, --long...) do not change the bytes
+    if not files: files = ['-']
+    work = z.decompress if dec else (lambda b: z.compress(b, level))
+    for f in files:
+        try:
+            if f == '-':
+                if p.inp is None: _err(p, 'zstd: no standard input'); return 1
+                data = p.inp.read()
+            else:
+                with open(f, 'rb') as fh: data = fh.read()
+            res = work(data)
+        except (OSError, z.ZstdError) as e: _err(p, f'zstd: {f}: {e}'); return 1
+        if to_out or (f == '-' and out is None): _bytes_out(p, res); continue
+        dst = out or (f[:-4] if dec and f.endswith('.zst') else f + '.zst' if not dec else None)
+        if dst is None: _err(p, f'zstd: {f}: unknown suffix (.zst expected)'); return 1
+        with open(dst, 'wb') as fh: fh.write(res)
+    return 0
+
+
+@tool('xattr')
+def xattr(p):   # xattr -p NAME FILE (romfs_image.py guest: a case-collision name's guest name); other uses are not needed on the iPhone
+    a = [x for x in p.argv[1:] if x not in ('-s',)]
+    if len(a) == 3 and a[0] == '-p':
+        try: v = _getxattr(a[2], a[1])
+        except OSError as e: _err(p, f'xattr: {a[2]}: {e.strerror or e}'); return 1
+        _say(p, v.decode('utf-8', 'replace')); return 0
+    if a[:1] in (['-c'], ['-cr'], ['-rc']): return 0   # clearing Finder data before codesign: nothing to clear on the iPhone
+    _err(p, f'nxios xattr: {p.argv[1:]} is not available on the iPhone'); return 1
+
+
+def _getxattr(path, name):
+    if hasattr(os, 'getxattr'): return os.getxattr(path, name)   # Linux (a test bed)
+    libc = ctypes.CDLL(None, use_errno=True)
+    f = libc.getxattr; f.restype = ctypes.c_ssize_t
+    f.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int)   # Darwin: path, name, value, size, position, options
+    pb, nb = os.fsencode(path), name.encode()
+    n = f(pb, nb, None, 0, 0, 0)
+    if n < 0: e = ctypes.get_errno(); raise OSError(e, os.strerror(e))
+    buf = ctypes.create_string_buffer(n)
+    n = f(pb, nb, buf, n, 0, 0)
+    if n < 0: e = ctypes.get_errno(); raise OSError(e, os.strerror(e))
+    return buf.raw[:n]
 
 
 # ---- the native tools ----

@@ -41,7 +41,7 @@ check('Zelda: 本体 / 更新 sibling folders in one entry named 塞尔达', g.g
 check('a collection folder is not a game', 'Switch游戏' not in g and g.get('马力欧赛车') == ['MK8.nsp'])
 check('Splatoon: the DLC from another folder joins by title ID', len(g.get('喷射战士3', [])) == 3, g.get('喷射战士3'))
 check('two games in one folder: split, each with its own update', g.get('Game A') and len(g['Game A']) == 2 and g.get('Game B') and len(g['Game B']) == 2, f"{g.get('Game A')} {g.get('Game B')}")
-check('Switch Sports: the update goes with the base xci, not the 整合 one', len(g.get('Nintendo Switch运动 · xci本体', [])) == 2 and g.get('Nintendo Switch运动 · xci整合v1.5.0') == ['Switch Sports 整合.xci'])
+check('Switch Sports: one entry, the base that is not 整合 with its update', g.get('Nintendo Switch运动') == ['Switch Sports update.nsp', 'Switch Sports.xci'], [k for k in g if 'Switch运动' in k])
 
 # deeper trees, as share packs have them: <collection>/<game>/本体, /更新/2.0.2, /DLC; a game folder named only "2"; games side by side in a collection folder
 deep = [
@@ -53,6 +53,10 @@ deep = [
     ('任天堂！肝！/合集', [F('Cooking Mama Cookstar.nsp'), F('Big Brain Academy Brain vs Brain.nsp'), F('Big Brain Academy 1.0.1 更新.nsp', 1 << 20)]),
     ('任天堂！肝！/无名', [F('x.nsp', tid='0100E95004038000'), F('y.nsp', 1 << 20, tid='0100E95004038800')]),
     ('任天堂！肝！/别处', [F('z.nsp', 1 << 20, tid='0100E95004039001')]),
+    ('任天堂！肝！/游戏文件/[ZELDA无双 封印战记][Hyrule Warriors： Age of Imprisonment]', [F('hw.nsp', tid='0100A6801AB4A000')]),
+    ('任天堂！肝！/游戏文件/[ZELDA无双 封印战记][Hyrule Warriors： Age of Imprisonment]/升级档', [F('hw u.nsp', 1 << 20, tid='0100A6801AB4A800')]),
+    ('任天堂！肝！/游戏文件/塞尔达传说 旷野之息 The Legend of Zelda Breath of the Wild/xci整合版', [F('botw 整合.xci', tid='01007EF00011E000')]),
+    ('任天堂！肝！/游戏文件/塞尔达传说 旷野之息 The Legend of Zelda Breath of the Wild/nsp 非整合版', [F('botw.nsp', tid='01007EF00011E000'), F('botw u.nsp', 1 << 20, tid='01007EF00011E800'), F('botw dlc.nsp', 1 << 20, tid='01007EF00011F001')]),
 ]
 g = {name: sorted(f['name'] for f in files) for _, name, files in pan.group(deep)}
 check('Animal Crossing: 本体 + 更新/2.0.2 + DLC under the game folder, one entry', g.get('集合啦！动物森友会 Animal Crossing New Horizons') == ['动物森友会 v2.0.2.nsp', '动物森友会.nsp', '快乐家乐园.nsp'], list(g))
@@ -60,7 +64,9 @@ check('Rhythm Heaven: folders named "2" and "323" are not games', g.get('节奏�
 check('a collection folder with games side by side: one entry each, the update with its game',
       g.get('Cooking Mama Cookstar') == ['Cooking Mama Cookstar.nsp'] and g.get('Big Brain Academy Brain vs Brain') == ['Big Brain Academy 1.0.1 更新.nsp', 'Big Brain Academy Brain vs Brain.nsp'])
 check('title IDs read from the file headers group files with no ID in their names', g.get('无名') == ['x.nsp', 'y.nsp', 'z.nsp'], g.get('无名'))
-check('no entry named after a version folder', not any(k in g for k in ('2', '323', '档', '本体', '更新')), list(g))
+check('a game folder named only in brackets is a game, its 升级档 with it', g.get('ZELDA无双 封印战记 Hyrule Warriors： Age of Imprisonment') == ['hw u.nsp', 'hw.nsp'], list(g))
+check('BotW: xci整合版 and nsp 非整合版 are one entry, the nsp with its update and DLC', g.get('塞尔达传说 旷野之息 The Legend of Zelda Breath of the Wild') == ['botw dlc.nsp', 'botw u.nsp', 'botw.nsp'], [k for k in g if '旷野' in k or '非整合' in k])
+check('no entry named after a version or collection folder', not any(k in g for k in ('2', '323', '档', '本体', '更新', '游戏文件', 'nsp 非整合版')), list(g))
 
 # the title ID from a file's header: a ticket in an NSP's table; else the meta NCA's header (AES-XTS with header_key), an NSP's or an XCI's secure partition's
 import struct
@@ -107,6 +113,8 @@ try:
     for name, key, f in ((f'{T} · nsp主体', f'{T}/nsp主体', games[0][1][0]), (f'{T} · nsp升级v1.0.1', f'{T}/nsp升级v1.0.1', games[1][1][0])):
         os.makedirs(os.path.join(D, name)); json.dump({'minatool_pan': 'game', 'path': key, 'files': [f]}, open(os.path.join(D, name, pan.MARK), 'w'))
     os.makedirs(os.path.join(D, f'{T} · nsp主体', '0100383012646000_build', 'extract'))
+    pan.refresh(D)
+    os.rename(os.path.join(D, T), os.path.join(D, '档'))   # what the previous version named it
     pan.refresh(D)
     left = sorted(x for x in os.listdir(D) if x != pan.HOME)
     check('refresh: one folder for the game, the build cache kept', left == [T] and os.path.isdir(os.path.join(D, T, '0100383012646000_build', 'extract')), left)

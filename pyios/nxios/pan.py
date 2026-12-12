@@ -348,7 +348,7 @@ def ensure_home(docs):
     return home
 
 
-VARIANT = re.compile(r'(v\d|ver|upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展|本体|主体|整合|合集|base|xci|nsp|nsz|xcz|版本|历史|旧版|最新|old|latest)', re.I)
+VARIANT = re.compile(r'(非整合|整合版|完整版|中文版|汉化版|免安装|简体|繁体|中文|汉化|v\d|ver|upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展|本体|主体|整合|合集|base|xci|nsp|nsz|xcz|版本|历史|旧版|最新|old|latest)', re.I)
 UPDLIKE = re.compile(r'(upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展)', re.I)
 DLCLIKE = re.compile(r'(dlc|aoc|追加|季票|扩展)', re.I)
 UPDVER = re.compile(r'\[v[1-9]\d{4,}\]', re.I)   # 文件名里的版本号：[v0] 是本体，[v65536]、[v131072]… 是更新
@@ -379,12 +379,15 @@ def title_of(name, where='', tid=None):
 def _variant_only(s): return not _stem(s)   # 文件夹名只是「nsp主体」「升级补丁 v1.1.0」「2.0.2」「历史版本」这种版本说明，不是游戏名
 
 
-def _stem(s):   # 游戏名：去掉 [..] (..) 【..】、扩展名、版本说明
+def _stem(s):   # 游戏名：去掉 [..] (..) 【..】、扩展名、title ID、版本说明；只剩「档」「2」「323」「非 版」这种时 ''（不是游戏名）
     s = re.sub(r'\.(nsp|nsz|xci|xcz|nup|exe)$', '', s, flags=re.I)
-    s = re.sub(r'[\[\(（【][^\]\)）】]*[\]\)）】]', ' ', s)
-    s = re.sub(r'v?\d+(\.\d+)+', ' ', s, flags=re.I)   # 版本号（中文后面紧跟的也算：「更新v1.0.2」）
-    s = re.sub(r'[\s_\-·.]+', ' ', VARIANT.sub(' ', s)).strip()
-    return s if len(re.sub(r'[\W_\d]+', '', s, flags=re.U)) >= 2 else ''   # 只剩「档」「2」「323」这种：不是游戏名
+    s = TID_RE.sub(' ', s)
+    def clean(t):
+        t = re.sub(r'v?\d+(\.\d+)+', ' ', t, flags=re.I)   # 版本号（中文后面紧跟的也算：「更新v1.0.2」）
+        t = re.sub(r'[\s_\-·.]+', ' ', VARIANT.sub(' ', t)).strip()
+        return t if len(re.sub(r'[\W_\d]+', '', t, flags=re.U)) >= 2 else ''
+    out = clean(re.sub(r'[\[\(（【][^\]\)）】]*[\]\)）】]', ' ', s))
+    return out or clean(re.sub(r'[\[\]\(\)（）【】]', ' ', s))   # 整个名字都在方括号里（[ZELDA无双 封印战记][Hyrule Warriors…]）：括号里的就是游戏名
 
 
 def _name_of(s):   # 显示用的游戏名：文件夹名本身（只有方括号时去掉括号）
@@ -598,13 +601,13 @@ def group(games):
             out.append((cs[0][0], cs[0][1], [x[0] for x in recs])); continue
         home = list(next(c for c in cs if any(x[3] == 'base' for x in c[3])))   # 放着本体的那一项：用它的路径和名字
         if ident[0] == 'name' and len(cs) > 1: home[1] = _stem(last(home[0].split('#')[0])) or home[1]   # 「塞尔达 本体」+「塞尔达 更新」→「塞尔达」
-        if len(basedirs) == 1 or len({_root(d)[0] for d in basedirs}) == len(basedirs) == 1:
-            files = [x[0] for x in recs if x[3] == 'base'] + [x[0] for x in extras]
-            out.append((home[0], home[1], files)); continue
-        for d in basedirs:   # 本体在几个子文件夹里（xci本体 / xci整合…）：各一项
-            mine = [x[0] for x in recs if x[3] == 'base' and x[1] == d]
-            whole = '整合' in d or any('整合' in f.get('name', '') for f in mine)
-            out.append((d, f'{home[1]} · {last(d)}', mine + ([] if whole else [x[0] for x in extras])))
+        if len(basedirs) > 1:   # 本体在几个子文件夹里各有一份（xci整合版 / nsp非整合版…）：一个游戏只列一项，用不是整合版的那份（nsp 优先）加上更新、DLC
+            whole = lambda d: '整合' in d.replace('非整合', '') or any('整合' in x[0].get('name', '').replace('非整合', '') for x in recs if x[1] == d and x[3] == 'base')
+            fmt = lambda d: 0 if any(x[0].get('name', '').lower().endswith(('.nsp', '.nsz')) for x in recs if x[1] == d and x[3] == 'base') else 1
+            pick = min(basedirs, key=lambda d: (whole(d), fmt(d), basedirs.index(d)))
+            if whole(pick): out.append((home[0], home[1], [x[0] for x in recs if x[1] == pick and x[3] == 'base'])); continue   # 只有整合版：它本来就带着更新
+            out.append((home[0], home[1], [x[0] for x in recs if x[1] == pick and x[3] == 'base'] + [x[0] for x in extras])); continue
+        out.append((home[0], home[1], [x[0] for x in recs if x[3] == 'base'] + [x[0] for x in extras]))
     seen, uniq = set(), []
     for k, n, fs in out:   # 记录用的路径不重复，文件不重复
         while k in seen: k += '#'
@@ -719,7 +722,7 @@ def refresh(docs, keys=None):
         while name.lower() in used or (name != local.get(key) and name in local.values()): name = f'{base} ({k})'; k += 1
         if key in local and local[key] != name:
             old = os.path.join(docs, local[key])
-            fresh = os.listdir(old) == [MARK] or (key in adopted and not any(x.lower().endswith(KEEP_EXTS) for x in os.listdir(old)))   # 还没下载过，或刚合并、还没做好 IPA
+            fresh = not any(x.lower().endswith(KEEP_EXTS) for x in os.listdir(old))   # 还没做好 IPA：换成现在的名字（以前的版本起错的名字「档」「2」也改过来）
             if fresh and not os.path.exists(os.path.join(docs, name)):   # 换成现在的名字
                 os.replace(old, os.path.join(docs, name)); say(f'  {local[key]} 改名为 {name}')
             else: name = local[key]   # 已经下载过 / 转换过（文件夹可能被改成了游戏名）：保留原来的文件夹，只更新要下载的文件

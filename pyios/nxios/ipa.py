@@ -179,6 +179,33 @@ def _explain_missing_base(b):
     b.scan_nsps = scan_nsps
 
 
+class _StaleProfile(BaseException):   # not an Exception: cli lets it through (its finally still restores the environment), build moves the profile aside and runs again
+    def __init__(self, root, builds, version):
+        super().__init__(root); self.root, self.builds, self.version = Path(root), list(builds), version
+
+
+def _stale_profile(b):
+    """上次转换（例如只有本体时）留下的临时配置只登记了旧版本，这次文件夹里多了更新：引擎拒绝打包并要求手动换个空文件夹重新分析。
+    转换器替用户做这件事：把旧配置改名留着（不删除），重新分析一次"""
+    pick = b.provisional_version
+    def provisional_version(have, builds, requested, profile_root):
+        version = requested or max(have, key=b.vnum)
+        if not requested and version in have and version not in builds and builds:
+            raise _StaleProfile(profile_root, builds, version)
+        return pick(have, builds, requested, profile_root)
+    b.provisional_version = provisional_version
+
+
+def _move_aside(root, builds):
+    """profile → profile.旧-v0（已有就加编号）：引擎的规矩是不删用户的数据"""
+    tag = '-'.join(str(x) for x in builds)[:60] or 'old'
+    for n in range(100):
+        new = root.with_name(f'{root.name}.旧-{tag}' + (f'-{n}' if n else ''))
+        if not new.exists():
+            root.rename(new); return new
+    raise OSError(f'{root}: too many old profiles')
+
+
 def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
     """lang_fallback: the Windows tool's 不支持时自动换繁体中文，再不行用默认 (a language the game lacks: Traditional Chinese, else English, else the game's first, instead of stopping)"""
     sys.path.insert(0, str(REPO / 'scripts'))
@@ -202,6 +229,7 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
             rm(p)
         b.game_language, b.rmtree = game_language, rmtree
         _explain_missing_base(b)
+        _stale_profile(b)
         _bar_progress(b)   # 把引擎的进度事件也画成一条会更新的进度条（转换器界面只显示步骤名，不显示 done/total）
     import pack_nup
     from nxios import nupmap
@@ -211,7 +239,14 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
     if os.name == 'nt': b.can_clone = lambda d: False   # a Windows test bed: clonefile is Apple's (the iPhone has it)
     argv = [str(nsp_dir), '-k', str(keys), '-o', str(out_ipa), '--progress', 'json', '--no-heap-check', '--gpu', 'none', '--allow-other-metal', *extra]   # --gpu none: the pipeline archive needs metal-tt (a Mac tool)
     if language: argv += ['-l', language]
-    return b.cli(argv)
+    for again in (False, True):
+        try: return b.cli(argv)
+        except _StaleProfile as s:
+            if again: b.PROG.say(f'[RED] the provisional profile at {s.root} still describes {", ".join(s.builds)}, not {s.version}'); return 1
+            new = _move_aside(s.root, s.builds)
+            print(f'上次转换留下的临时配置只登记了 {", ".join(s.builds)}，这次文件夹里要转的是 {s.version}（多了更新）：'
+                  f'旧配置改名为 {new.name} 留着，重新分析游戏', flush=True)
+            b.say(f'stale provisional profile ({", ".join(s.builds)}, inputs select {s.version}): moved to {new}, surveying again')
 
 
 if __name__ == '__main__':   # test bed: python3 -m nxios.ipa <rt> <nsp_dir> <keys> <out.ipa> [language]

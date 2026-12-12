@@ -120,6 +120,33 @@ sys.exit(3)
     try: subprocess.run(['nxios-no-such-program']); missing = False
     except FileNotFoundError: missing = True
     check('an unknown program is FileNotFoundError, as on a Mac', missing)
+
+    # ---- a provisional profile from a base-only run, the folder now with an update: moved aside and surveyed again (Taiko) ----
+    ipa.RT, ipa.REPO = __import__('pathlib').Path(W), __import__('pathlib').Path(ENGINE)
+    sys.path.insert(0, os.path.join(ENGINE, 'scripts')); import build_ipa_from_nsp as eng
+    G = os.path.join(W, 'game'); prof = os.path.join(G, '0100383012646000_build', 'profile')
+    os.makedirs(os.path.join(prof, '0100383012646000')); open(os.path.join(prof, '0100383012646000', 'game.tsv'), 'w').close()
+    runs = []
+    def fake_main(args):   # the cached survey registers what the profile folder holds; the inputs have v0 and an update
+        builds = {'v0': {}} if os.path.isdir(prof) else None
+        if builds is None: os.makedirs(prof); builds = {'v0': {}, 'v262144': {}}   # the survey again
+        runs.append(sorted(builds))
+        runs.append(eng.provisional_version({'v0', 'v262144'}, builds, None, prof))
+    real_main = eng.main; eng.main = fake_main
+    try: rc = ipa.build(G, os.path.join(W, 'prod.keys'), os.path.join(W, 'out.ipa'))
+    finally: eng.main = real_main
+    check('a stale provisional profile is moved aside and the game surveyed again (update added)',
+          rc == 0 and runs == [['v0'], ['v0', 'v262144'], 'v262144'] and os.path.isdir(prof + '.旧-v0'), f'rc {rc}, {runs}, {os.listdir(os.path.dirname(prof))}')
+    open(os.path.join(prof + '.旧-v0', 'keep'), 'w').close()
+    shutil.rmtree(prof); os.makedirs(os.path.join(prof, '0100383012646000'))
+    try:
+        eng.main = lambda args: eng.provisional_version({'v0', 'v262144'}, {'v0': {}}, None, prof)
+        rc = ipa.build(G, os.path.join(W, 'prod.keys'), os.path.join(W, 'out.ipa'))
+    finally: eng.main = real_main
+    check('a second stale profile gets its own name; the first is kept', rc == 1 and os.path.isfile(os.path.join(prof + '.旧-v0', 'keep')) and os.path.isdir(prof + '.旧-v0-1'),
+          f'rc {rc}, {os.listdir(os.path.dirname(prof))}')
+    check('a version asked for is the engine\'s own check (no move)', not os.path.exists(prof + '.旧-v0-2') and
+          eng.provisional_version({'v0', 'v262144'}, {'v0': {}}, 'v0', prof) == 'v0')
 finally:
     shutil.rmtree(W, ignore_errors=True)
 

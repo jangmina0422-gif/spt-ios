@@ -3,7 +3,7 @@
 #   build(nsp_dir, keys, out_ipa, language): the script's own steps; its build_ipa.sh (xcodegen + xcodebuild) is replaced by nxios.pack
 # rt: the runtime folder: s2/ (porter and nxnative), bin/ (placeholders), tmp/
 #   NXIOS_EXEC_<TOOL>=path (nx_extract, dmsh_xlate, spirv_cross): a test bed runs those executables instead of the dylibs' entry points
-import os, sys
+import os, sys, time
 from pathlib import Path
 from . import proc, tools
 
@@ -214,6 +214,39 @@ def _app_name(b):
     b.extracted_app_name = extracted_app_name
 
 
+def _heap_guess(b):
+    """有「虚拟地址内存」（NPDM system resource）又自己设堆的游戏：引擎猜一个 5 GB 的块、堆区只有 128 MB，再在 Mac 上启动游戏一次（heap check）看它要多少堆、改配置。
+    iPad 上没有这一步（不能在转换器里启动游戏），配置就停在 128 MB，游戏一 SetHeapSize 就崩（太鼓达人：要 384 MB）。
+    这里照 heap check 的规则（profile_guess.heap_signals）按「游戏能要的最大的堆」来分：应用内存池 − 64 MB 给堆区，块里剩下的给 alias 区（至少 1 GB；
+    iPad 地址空间够时游戏启动时会把 alias 区扩到 16 GB，profile 里的 mem_alias 只决定堆区留多大）。只是地址空间，不是内存"""
+    rw = b.rewrite
+    def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *a, **k):
+        g = rw(py, repo, exe_dir, out, env, logs, g, provisional, *a, **k)
+        try:
+            if provisional and not b.heap_checked(g) and b.pg.heap_check_needed(exe_dir): g = _size_heap(b, g)
+        except Exception as e: b.say(f'[RED] nxios: heap region left as guessed ({type(e).__name__}: {e})')
+        return g
+    b.rewrite = rewrite
+
+
+def _size_heap(b, g):
+    MiB = 1 << 20
+    reserve, alias, stack, pool = (int(g.get(k), 0) for k in ('mem_reserve', 'mem_alias', 'mem_stack', 'app_pool'))
+    heap, req = reserve - 0x10000000 - stack - alias, pool - 64 * MiB
+    p = g.dir / 'game.tsv'
+    stamp = lambda how: b.atomic_text(p, p.read_text(encoding='utf-8') + f'\n# heap check: {time.strftime("%Y-%m-%d")}, not run on the iPad (it boots the game on a Mac): {how}\n')
+    if req <= heap:
+        stamp(f'the {heap // MiB} MB heap region already holds the app pool less 64 MB'); return type(g)(g.dir)
+    why = (f'no heap check on the iPad: the heap region takes the largest heap the game can ask for (the {pool // MiB} MB app pool less 64 MB) instead of {heap // MiB} MB, '
+           'the alias region the rest of the block (the game widens it to 16 GB where the iPad has the address space)')
+    sig = {k: (v, why) for k, (v, _) in b.pg.heap_signals(f'SetHeapSize OOM: req {req:#x}', g).items() if k in ('mem_alias', 'mem_reserve') and g.get(k, '') != v}
+    if sig: g = b.set_keys(g, sig, 'Heap region on the iPad')
+    stamp('heap region from the app pool' + (f'; set {", ".join(f"{k} {v}" for k, (v, _) in sig.items())}' if sig else ''))
+    b.say('heap check: not on the iPad (it boots the game on a Mac); ' + (', '.join(f'{k} {v}' for k, (v, _) in sig.items()) or 'nothing to change') + f': {why}')
+    print(f'这个游戏自己设堆内存，引擎原来只猜了 {heap // MiB} MB（Mac 上会启动游戏量一下，iPad 上量不了）：改成按最大能要的 {req // MiB} MB 留地址空间', flush=True)
+    return type(g)(g.dir)
+
+
 def _no_seed(b):
     """引擎做完后在 ~/.local（iOS 不让写，日志里一行红字）存一份「build seed」：Mac 上不用 NSP 和 prod.keys 就能重新打包用的。
     转换器没有这个功能，转换完还会删工作文件省空间，就不存了"""
@@ -255,6 +288,7 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
         _explain_missing_base(b)
         _stale_profile(b)
         _app_name(b)
+        _heap_guess(b)
         _no_seed(b)
         _bar_progress(b)   # 把引擎的进度事件也画成一条会更新的进度条（转换器界面只显示步骤名，不显示 done/total）
     import pack_nup

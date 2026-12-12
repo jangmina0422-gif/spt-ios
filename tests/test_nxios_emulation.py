@@ -157,6 +157,18 @@ sys.exit(3)
     check('the app name follows the conversion language, Chinese before the first entry (Korean)',
           names == {'zh-Hans': '太鼓之达人', 'zh-Hant': '太鼓之達人', 'en-US': '太鼓之达人', None: '太鼓之达人'} and eng.extracted_app_name('自己起的', '', _P(W) / 'ctl', _P(W)) == '自己起的', str(names))
     check('no build seed under ~/.local (iOS: Operation not permitted)', eng._persist_build_seed(*range(21)) is None)
+    # ---- no heap check on the iPad: a virtual-address-memory game's guessed 128 MB heap region (Taiko no Tatsujin: SetHeapSize OOM: req 0x18000000 > cap 0x8000000) ----
+    sys.path.insert(0, os.path.join(ENGINE, 'dm', 'games')); import profile_guess, game as gamemod
+    eng.pg = profile_guess   # main imports it (global pg)
+    hp = os.path.join(W, 'heap', '0100D9A005ED6000'); os.makedirs(hp)
+    open(os.path.join(hp, 'game.tsv'), 'w').write('modules\tmain sdk\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nsys_resource\t0x10000000\n')
+    hg = ipa._size_heap(eng, gamemod.Game(hp))
+    cap = int(hg.get('mem_reserve'), 0) - int(hg.get('mem_alias'), 0) - int(hg.get('mem_stack'), 0) - 0x10000000   # hle_svc.c mem_init_once heap_cap
+    check('the heap region holds the largest heap the game can ask for (app pool − 64 MB), the block as it was, at least 1 GB of alias',
+          cap >= 0xCD500000 - 0x4000000 and cap >= 0x18000000 and hg.get('mem_reserve') == '0x140000000' and int(hg.get('mem_alias'), 0) >= 0x40000000 and eng.heap_checked(hg),
+          f'heap {cap:#x}, alias {hg.get("mem_alias")}')
+    before = open(os.path.join(hp, 'game.tsv')).read()
+    check('the next conversion keeps it (stamped as checked)', eng.heap_checked(gamemod.Game(hp)) and ipa._size_heap(eng, gamemod.Game(hp)).get('mem_alias') == hg.get('mem_alias'), before[-200:])
     check('a version asked for is the engine\'s own check (no move)', not os.path.exists(prof + '.旧-v0-2') and
           eng.provisional_version({'v0', 'v262144'}, {'v0': {}}, 'v0', prof) == 'v0')
 finally:

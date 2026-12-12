@@ -145,6 +145,18 @@ sys.exit(3)
     finally: eng.main = real_main
     check('a second stale profile gets its own name; the first is kept', rc == 1 and os.path.isfile(os.path.join(prof + '.旧-v0', 'keep')) and os.path.isdir(prof + '.旧-v0-1'),
           f'rc {rc}, {os.listdir(os.path.dirname(prof))}')
+    # ---- the home screen name: an Asian release (Korean, Traditional, Simplified only) is named in the conversion language, not Korean (the first entry) ----
+    from pathlib import Path as _P
+    ctl = bytearray(0x4000)
+    for i, n in ((12, '태고의 달인'), (13, '太鼓之達人'), (14, '太鼓之达人')): ctl[i * 0x300:i * 0x300 + len(n.encode())] = n.encode()
+    os.makedirs(os.path.join(W, 'ctl'), exist_ok=True); open(os.path.join(W, 'ctl', 'control.nacp'), 'wb').write(ctl)
+    names = {}
+    for lang in ('zh-Hans', 'zh-Hant', 'en-US', None):
+        eng._nxios_lang = lang; names[lang] = eng.extracted_app_name(None, '', _P(W) / 'ctl', _P(W) / 'none')
+    eng._nxios_lang = 'zh-Hans'
+    check('the app name follows the conversion language, Chinese before the first entry (Korean)',
+          names == {'zh-Hans': '太鼓之达人', 'zh-Hant': '太鼓之達人', 'en-US': '太鼓之达人', None: '太鼓之达人'} and eng.extracted_app_name('自己起的', '', _P(W) / 'ctl', _P(W)) == '自己起的', str(names))
+    check('no build seed under ~/.local (iOS: Operation not permitted)', eng._persist_build_seed(*range(21)) is None)
     check('a version asked for is the engine\'s own check (no move)', not os.path.exists(prof + '.旧-v0-2') and
           eng.provisional_version({'v0', 'v262144'}, {'v0': {}}, 'v0', prof) == 'v0')
 finally:

@@ -196,6 +196,30 @@ def _stale_profile(b):
     b.provisional_version = provisional_version
 
 
+NAME_ORDER = ('zh-Hans', 'zh-Hant', 'en-US', 'ja')   # 同转换器给文件夹起名的顺序（app.NACP_ORDER）
+
+
+def _app_name(b):
+    """桌面上的 App 名：引擎取 control.nacp 里第一个有名字的语言（美式英语排第一），亚洲版游戏（只有韩 / 繁 / 简）就成了韩文名。
+    没在设置里填名字时，按转换的语言、简体、繁体、英语、日语的顺序取"""
+    pick = b.extracted_app_name
+    def extracted_app_name(requested, configured, game, base, profile_name=''):
+        if not (requested or configured):
+            nacp = getattr(b, 'nacp', None) or __import__('nacp')   # main imports it (global nacp) before naming the app
+            for ctrl in (Path(game) / 'control.nacp', Path(base) / 'control.nacp'):
+                ns = nacp.names(ctrl)
+                for c in dict.fromkeys(x for x in (b._nxios_lang, b.LANG_NEAR.get(b._nxios_lang), *NAME_ORDER) if x):
+                    if ns.get(c): return ns[c]
+        return pick(requested, configured, game, base, profile_name)
+    b.extracted_app_name = extracted_app_name
+
+
+def _no_seed(b):
+    """引擎做完后在 ~/.local（iOS 不让写，日志里一行红字）存一份「build seed」：Mac 上不用 NSP 和 prod.keys 就能重新打包用的。
+    转换器没有这个功能，转换完还会删工作文件省空间，就不存了"""
+    b._persist_build_seed = lambda *a, **k: None
+
+
 def _move_aside(root, builds):
     """profile → profile.旧-v0（已有就加编号）：引擎的规矩是不删用户的数据"""
     tag = '-'.join(str(x) for x in builds)[:60] or 'old'
@@ -230,11 +254,14 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
         b.game_language, b.rmtree = game_language, rmtree
         _explain_missing_base(b)
         _stale_profile(b)
+        _app_name(b)
+        _no_seed(b)
         _bar_progress(b)   # 把引擎的进度事件也画成一条会更新的进度条（转换器界面只显示步骤名，不显示 done/total）
     import pack_nup
     from nxios import nupmap
     nupmap.install(pack_nup)   # .nup read straight from the cloud: no mmap of the shell
     b._nxios_fallback = lang_fallback
+    b._nxios_lang = language
     b.TOOL_PATHS = [str(RT / 'bin')]
     if os.name == 'nt': b.can_clone = lambda d: False   # a Windows test bed: clonefile is Apple's (the iPhone has it)
     argv = [str(nsp_dir), '-k', str(keys), '-o', str(out_ipa), '--progress', 'json', '--no-heap-check', '--gpu', 'none', '--allow-other-metal', *extra]   # --gpu none: the pipeline archive needs metal-tt (a Mac tool)

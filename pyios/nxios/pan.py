@@ -250,7 +250,9 @@ def find_games(limit=3000):
         for f in files:
             ok = f in games; other += not ok
             listing.append(f'  {"游戏 " if ok else "     "}{f.get("name")}  {int(f.get("size") or 0) / 2**30:.2f} GB')
-        todo += [(f['id'], (path + '/' if path else '') + f['name']) for f in folders if f.get('id')]
+        skip = [f for f in folders if SKIP_DIR.search(f.get('name', ''))]   # 「历史版本[不用下载]」：分享的人说了不用下载的旧版本，不并进游戏
+        if skip: listing.append('  （跳过：' + '、'.join(f.get('name', '') for f in skip) + '）')
+        todo += [(f['id'], (path + '/' if path else '') + f['name']) for f in folders if f.get('id') and f not in skip]
     global LISTING; LISTING = listing
     say(f'网盘里看了 {seen} 个文件夹：{sum(len(g) for _, g in out)} 个游戏文件，{other} 个别的文件（清单见「{HOME}」文件夹里的 网盘文件清单.txt）')
     if other:   # 别的文件是什么（Switch 2 游戏可能是别的格式：散文件夹、分卷、压缩包…）
@@ -266,6 +268,7 @@ def find_games(limit=3000):
     return out
 
 
+SKIP_DIR = re.compile(r'不用下载|无需下载|不需要下载')
 LISTING = []
 COMPLETE = True   # 上次 find_games 看完了整个网盘（没看完时不删网盘里「没有了」的游戏）
 
@@ -375,8 +378,9 @@ def _variant_only(s):   # 文件夹名只是「nsp主体」「升级补丁 v1.1.
 def _stem(s):   # 游戏名：去掉 [..] (..) 【..】、扩展名、版本说明
     s = re.sub(r'\.(nsp|nsz|xci|xcz|nup|exe)$', '', s, flags=re.I)
     s = re.sub(r'[\[\(（【][^\]\)）】]*[\]\)）】]', ' ', s)
-    s = re.sub(r'\bv?\d+(\.\d+)+\b', ' ', s, flags=re.I)
-    return re.sub(r'[\s_\-·.]+', ' ', VARIANT.sub(' ', s)).strip()
+    s = re.sub(r'v?\d+(\.\d+)+', ' ', s, flags=re.I)   # 版本号（中文后面紧跟的也算：「更新v1.0.2」）
+    s = re.sub(r'[\s_\-·.]+', ' ', VARIANT.sub(' ', s)).strip()
+    return s if len(re.sub(r'[\W_\d]+', '', s, flags=re.U)) >= 2 else ''   # 只剩「档」「2」「323」这种：不是游戏名
 
 
 def _folder_groups(games):

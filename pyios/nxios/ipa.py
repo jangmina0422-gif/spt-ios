@@ -72,7 +72,10 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
     # in-repo source (dmsh_xlate --source-sha checks that), SPIRV-Cross is nxspirv.dylib and the libraries hold MSL source: as own_compilers.py does for a Mac's own compilers, those
     # differences from the lock are noted, not fatal; a translator from other source, or one that does not run, still stops the build
     sys.path.insert(0, str(REPO / 'dm/gfx/tools')); import tool_lock
-    strict = tool_lock.check_tools
+    # the module's own check, kept on the module: setup runs for every conversion, nxios.proc shares modules between them, and own_compilers.py puts its own
+    # check_tools (no arguments) in tool_lock's place on every run, so the second conversion in one app session took that one for the strict check and stopped the
+    # iOS shaders: "TypeError: check_tools() takes 0 positional arguments but 1 was given" (Shin chan: Shiro and the Coal Town after another game)
+    strict = tool_lock.__dict__.setdefault('_nxios_strict', tool_lock.check_tools)
     def check_tools(check_metal=True):
         bad = strict(check_metal)
         keep = [b for b in bad if b.startswith('the translator') or (b.endswith('/ actual missing') and not b.startswith('metal_'))]

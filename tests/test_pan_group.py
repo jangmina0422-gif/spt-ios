@@ -122,5 +122,34 @@ try:
     got = pan.recheck(os.path.join(D, T), mk)
     check('conversion finds each file in its own folder', [f['dir'] for f in got['files']] == [f'{T}/nsp主体', f'{T}/nsp升级v1.0.1'], [f.get('dir') for f in got['files']])
 finally: shutil.rmtree(D, ignore_errors=True)
+
+# ---- a package short of its trailing certificate (Taiko no Tatsujin's DLC: "PFS0 entry 3 lies outside the package payload (offset 118976, size 1792, available 120762)") ----
+import socket, struct
+def pfs(entries):   # [(name, size)] → a PFS0 with zero data
+    names = b''.join(n.encode() + b'\0' for n, _ in entries); names += b'\0' * (-len(names) % 16)
+    tab, off, no = b'', 0, 0
+    for n, sz in entries: tab += struct.pack('<QQII', off, sz, no, 0); off += sz; no += len(n) + 1
+    return b'PFS0' + struct.pack('<II', len(entries), len(names)) + b'\0' * 4 + tab + names + b'\0' * off
+whole = pfs([('a.nca', 115000), ('b.cnmt.nca', 3584), ('c.tik', 704), ('c.cert', 1792)])
+check('a package short of its certificate only: padded to its table', pan._pfs_pad(whole[:len(whole) - 6], len(whole) - 6) == len(whole))
+check('a whole package: nothing to pad', pan._pfs_pad(whole, len(whole)) == 0)
+check('short into the ticket (the title key): not padded, the engine skips it', pan._pfs_pad(whole[:len(whole) - 1792 - 100], len(whole) - 1792 - 100) == 0)
+check('not a PFS0: not padded', pan._pfs_pad(b'\0' * 64, 10) == 0)
+cut = len(whole) - 1056
+class R:
+    def __init__(self, f): self.f = f
+    def read(self, off, n): return whole[off:min(off + n, cut)]
+real_ranged = pan._Ranged; pan._Ranged = R
+try: pads = pan._pfs_pads([{'id': 'd1', 'name': '[DLC]炎.nsp', 'size': cut}, {'id': 'x', 'name': 'notes.txt', 'size': 5}])
+finally: pan._Ranged = real_ranged
+check('stream finds the packages to pad (headers read from the cloud)', pads == {'d1': len(whole)}, pads)
+v = pan.Vfs(None); v.add('炎.nsp', 'd1', cut); v.vsize['炎.nsp'] = len(whole)
+v._read = lambda rel, src, off, n: whole[off:off + n] if off + n <= cut else (_ for _ in ()).throw(AssertionError('read past the real file'))
+c = socket.create_connection(('127.0.0.1', v.port)); fr = c.makefile('rb')
+def ask(off, n):
+    c.sendall(f'炎.nsp\t{off}\t{n}\n'.encode()); r = struct.unpack('<q', fr.read(8))[0]; return r, fr.read(r) if r > 0 else b''
+r1, d1 = ask(cut - 100, 5000); r2, d2 = ask(len(whole) - 10, 100)
+c.close(); v.close()
+check('the streaming server answers past the real end with zeros, up to the table size', r1 == 1056 + 100 and d1 == whole[cut - 100:cut] + b'\0' * 1056 and r2 == 10 and d2 == b'\0' * 10, (r1, r2))
 print(f'{len(fails)} failed: {fails}' if fails else 'all passed')
 sys.exit(1 if fails else 0)

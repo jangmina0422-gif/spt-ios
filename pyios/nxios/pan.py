@@ -868,7 +868,7 @@ class Vfs:
 
     def __init__(self, cache_dir=None):
         import collections, concurrent.futures, socket, threading
-        self.files = {}; self.cache = collections.OrderedDict(); self.inflight = {}
+        self.files = {}; self.vsize = {}; self.cache = collections.OrderedDict(); self.inflight = {}
         self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.urls = {}; self.got = {}; self.bar = Bar('云盘读取')
         self.cache_dir = cache_dir; self.disk = {}; self.cfd = {}; self.dlock = threading.Lock()   # 每块取到后写进本机缓存文件，再读同一段就读磁盘，不再重复从云盘取
         if cache_dir: os.makedirs(cache_dir, exist_ok=True)
@@ -954,8 +954,9 @@ class Vfs:
                 data = b''
                 if not src: r = -2   # ENOENT
                 else:
-                    off = int(parts[1]); n = max(0, min(int(parts[2]), self.MAXREQ, src[1] - off))
-                    try: data = self._read(parts[0], src, off, n); r = len(data)
+                    off = int(parts[1]); n = max(0, min(int(parts[2]), self.MAXREQ, self.vsize.get(parts[0], src[1]) - off))
+                    real = max(0, min(n, src[1] - off))   # 补齐的部分（_pfs_pad：缺的证书）读成 0
+                    try: data = (self._read(parts[0], src, off, real) if real else b'') + bytes(n - real); r = len(data)
                     except Exception as e:
                         self.err = self.err or str(e); say(f'[RED] 从云盘读取失败（{parts[0]}）：{e}'); r = -5   # EIO
                 c.sendall(struct.pack('<q', r) + data)
@@ -1070,6 +1071,39 @@ class Stream:
     def __init__(self, vfs, lib): self.vfs, self.lib = vfs, lib
 
 
+def _pfs_pad(head, size):
+    """PFS0（.nsp / .nsz）比文件表说的短，而且超出去的只有证书（.cert：ticket 的签名链，解包和取 title key 都用不到）：返回补齐后的大小，否则 0。
+    太鼓达人的几百个 DLC 都是这样，各少几字节到一千多字节；nx_extract 遇到超出范围的项就整个跳过（PFS0 entry … lies outside the package payload）"""
+    import struct
+    if len(head) < 16 or head[:4] != b'PFS0': return 0
+    count, strings = struct.unpack_from('<II', head, 4)
+    hs = 16 + 24 * count + strings
+    if not 0 < count <= 4096 or hs > len(head): return 0
+    table = head[16 + 24 * count:hs]
+    end, over = 0, []
+    for i in range(count):
+        off, sz, no = struct.unpack_from('<QQI', head, 16 + 24 * i)
+        name = table[no:].split(b'\0', 1)[0].lower()
+        e = hs + off + sz; end = max(end, e)
+        if e > size: over.append(name)
+    if not over or end - size > 1 << 20: return 0
+    return end if all(n.endswith(b'.cert') for n in over) else 0
+
+
+def _pfs_pads(files):
+    """{文件 id: 补齐后的大小}：每个 .nsp / .nsz 读一次文件头（几个一起读）"""
+    import concurrent.futures
+    def one(f):
+        try:
+            size = int(f.get('size') or 0)
+            return f['id'], _pfs_pad(_Ranged(f).read(0, min(size, 0x8000)), size)
+        except Exception: return f['id'], 0
+    todo = [f for f in files if f.get('name', '').lower().endswith(('.nsp', '.nsz')) and f.get('size')]
+    if not todo: return {}
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:   # 同 probe
+        return {i: v for i, v in ex.map(one, todo) if v}
+
+
 def stream(nsp_dir, mark, bundle):
     """不下载：每个还没在本机的云盘文件放一个同样大小的空壳，转换程序读它时从云盘取。做不到时返回 None（改成先下载）"""
     lib = _nxvfs(bundle) if bundle and sys.platform == 'ios' else None
@@ -1077,14 +1111,16 @@ def stream(nsp_dir, mark, bundle):
     todo = [f for f in mark.get('files') or [] if not _done(nsp_dir, f)]
     if not todo: return None   # 都已经在本机了
     vfs = Vfs(os.path.join(nsp_dir, CACHE_DIR)); names = []
+    pads = _pfs_pads(todo)
     try:
         for f in todo:
             n = _fname(f['name']); p = os.path.join(nsp_dir, n)
             for q in (p, p + '.part'):
                 try: os.remove(q)
                 except OSError: pass
-            with open(p, 'wb') as o: o.truncate(f['size'])   # 稀疏文件：不占空间
+            with open(p, 'wb') as o: o.truncate(pads.get(f['id'], f['size']))   # 稀疏文件：不占空间
             names.append(n); vfs.add(n, f['id'], f['size'])
+            if f['id'] in pads: vfs.vsize[n] = pads[f['id']]
             with open(os.path.join(nsp_dir, SHELLS), 'w', encoding='utf-8') as o: json.dump(names, o, ensure_ascii=False)
         slots = lib.nxvfs_start(bundle.encode(), nsp_dir.encode(), vfs.port)
         if slots <= 0: raise PanError('没能接管文件读取')
@@ -1096,6 +1132,7 @@ def stream(nsp_dir, mark, bundle):
         from nxios import nupmap   # 空壳不能 mmap：.nup 改成按需读
         for n in names:
             st_ = os.stat(os.path.join(nsp_dir, n)); nupmap.SHELLS.add((st_.st_dev, st_.st_ino))
+        if pads: say(f'  {len(pads)} 个文件末尾少了一点：缺的只是最后的证书（.cert，解包用不到），按补齐了算，不再跳过（{"、".join([f["name"] for f in todo if f["id"] in pads][:3])}{" 等" if len(pads) > 3 else ""}）')
         say(f'边读边转：{len(todo)} 个文件（{sum(f["size"] for f in todo) / 2**30:.2f} GB）不下载，转换时直接从云盘读'
             f'（接管了 {lib.nxvfs_stat(0)} 个程序的 {slots} 处文件读取）')
         return Stream(vfs, lib)

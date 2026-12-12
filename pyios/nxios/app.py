@@ -55,7 +55,7 @@ def _run(job):
     _check_modules()   # after LIBCAPSTONE_PATH: capstone finds its library through it
     os.environ['NXIOS_LAUNCHER_DEFAULTS'] = json.dumps(job.get('defaults') or {})   # nxios.pack: the game's launcher defaults (rotation, picture shape, LAN play)
     from nxios import ipa, pack, pan
-    pre = pan.before_build(job['nsp_dir'], bundle)   # MinaTool 云盘: the 网盘 entry (refresh the list, no build), or a game still in the cloud (download it first)
+    pre = pan.before_build(job['nsp_dir'], bundle, job.get('keys'))   # MinaTool 云盘: the 网盘 entry (refresh the list, no build), or a game still in the cloud (download it first)
     if pre and pre[0] == 'home': return pre[1]
     pack.SEPARATE = None
     args = []

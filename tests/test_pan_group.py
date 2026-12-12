@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # nxios.pan: the cloud listing, one entry per game. A game's base, update and DLC in different folders (by the title ID in the file names, or by
 # folder names: 本体 / 主体 / 更新 / 升级 / 补丁 / DLC), several games in one folder split apart, a collection folder ("Switch游戏") not taken for a game,
-# an entry listed separately before (Taiko: "… · nsp主体" and "… · nsp升级v1.0.1") kept as the game's folder, and the files checked folder by folder.
+# title IDs read from file headers (a ticket, or the meta NCA with header_key, as NX2Apple's PackageHeaderTitleID), an entry listed separately before (Taiko: "… · nsp主体" and "… · nsp升级v1.0.1") kept as the game's folder, and the files checked folder by folder.
 # python3 tests/test_pan_group.py
 import json, os, shutil, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,8 +16,8 @@ def check(name, cond, extra=''):
 
 
 n = [0]
-def F(name, size=1 << 30):
-    n[0] += 1; return {'id': f'id{n[0]}', 'name': name, 'size': size}
+def F(name, size=1 << 30, tid=None):
+    n[0] += 1; return {'id': f'id{n[0]}', 'name': name, 'size': size, **({'tid': tid} if tid else {})}
 
 
 T = '太鼓达人咚咔 二合一大冒险 Taiko no Tatsujin Rhythmic Adventure Pack'
@@ -42,6 +42,60 @@ check('a collection folder is not a game', 'Switch游戏' not in g and g.get('�
 check('Splatoon: the DLC from another folder joins by title ID', len(g.get('喷射战士3', [])) == 3, g.get('喷射战士3'))
 check('two games in one folder: split, each with its own update', g.get('Game A') and len(g['Game A']) == 2 and g.get('Game B') and len(g['Game B']) == 2, f"{g.get('Game A')} {g.get('Game B')}")
 check('Switch Sports: the update goes with the base xci, not the 整合 one', len(g.get('Nintendo Switch运动 · xci本体', [])) == 2 and g.get('Nintendo Switch运动 · xci整合v1.5.0') == ['Switch Sports 整合.xci'])
+
+# deeper trees, as share packs have them: <collection>/<game>/本体, /更新/2.0.2, /DLC; a game folder named only "2"; games side by side in a collection folder
+deep = [
+    ('任天堂！肝！/游戏文件/集合啦！动物森友会 Animal Crossing New Horizons/本体', [F('动物森友会.nsp')]),
+    ('任天堂！肝！/游戏文件/集合啦！动物森友会 Animal Crossing New Horizons/更新/2.0.2', [F('动物森友会 v2.0.2.nsp', 1 << 20)]),
+    ('任天堂！肝！/游戏文件/集合啦！动物森友会 Animal Crossing New Horizons/DLC', [F('快乐家乐园.nsp', 1 << 20)]),
+    ('任天堂！肝！/游戏文件/节奏天国 奇迹之星 Rhythm Heaven Groove/2', [F('Rhythm Heaven.nsp')]),
+    ('任天堂！肝！/游戏文件/节奏天国 奇迹之星 Rhythm Heaven Groove/323', [F('Rhythm Heaven update.nsp', 1 << 20)]),
+    ('任天堂！肝！/合集', [F('Cooking Mama Cookstar.nsp'), F('Big Brain Academy Brain vs Brain.nsp'), F('Big Brain Academy 1.0.1 更新.nsp', 1 << 20)]),
+    ('任天堂！肝！/无名', [F('x.nsp', tid='0100E95004038000'), F('y.nsp', 1 << 20, tid='0100E95004038800')]),
+    ('任天堂！肝！/别处', [F('z.nsp', 1 << 20, tid='0100E95004039001')]),
+]
+g = {name: sorted(f['name'] for f in files) for _, name, files in pan.group(deep)}
+check('Animal Crossing: 本体 + 更新/2.0.2 + DLC under the game folder, one entry', g.get('集合啦！动物森友会 Animal Crossing New Horizons') == ['动物森友会 v2.0.2.nsp', '动物森友会.nsp', '快乐家乐园.nsp'], list(g))
+check('Rhythm Heaven: folders named "2" and "323" are not games', g.get('节奏天国 奇迹之星 Rhythm Heaven Groove') == ['Rhythm Heaven update.nsp', 'Rhythm Heaven.nsp'])
+check('a collection folder with games side by side: one entry each, the update with its game',
+      g.get('Cooking Mama Cookstar') == ['Cooking Mama Cookstar.nsp'] and g.get('Big Brain Academy Brain vs Brain') == ['Big Brain Academy 1.0.1 更新.nsp', 'Big Brain Academy Brain vs Brain.nsp'])
+check('title IDs read from the file headers group files with no ID in their names', g.get('无名') == ['x.nsp', 'y.nsp', 'z.nsp'], g.get('无名'))
+check('no entry named after a version folder', not any(k in g for k in ('2', '323', '档', '本体', '更新')), list(g))
+
+# the title ID from a file's header: a ticket in an NSP's table; else the meta NCA's header (AES-XTS with header_key), an NSP's or an XCI's secure partition's
+import struct
+from Crypto.Cipher import AES
+KEY = bytes(range(32))
+def xts_enc(data, key, sector):
+    t = int.from_bytes(AES.new(key[16:], AES.MODE_ECB).encrypt(sector.to_bytes(16, 'big')), 'little'); masks = bytearray()
+    for _ in range(len(data) // 16):
+        masks += t.to_bytes(16, 'little'); t <<= 1
+        if t >> 128: t = (t & ((1 << 128) - 1)) ^ 0x87
+    y = AES.new(key[:16], AES.MODE_ECB).encrypt(bytes(a ^ b for a, b in zip(data, masks)))
+    return bytes(a ^ b for a, b in zip(y, masks))
+def nca(tid, meta=True):
+    h = bytearray(0x400); h[0x200:0x204] = b'NCA3'; h[0x205] = 1 if meta else 0; h[0x210:0x218] = tid.to_bytes(8, 'little')
+    return xts_enc(bytes(h[:0x200]), KEY, 0) + xts_enc(bytes(h[0x200:]), KEY, 1)
+def table(magic, files, entry):
+    names = b''.join(n.encode() + b'\0' for n, _ in files); off = 0; rows = b''; noff = 0
+    for n, d in files:
+        rows += struct.pack('<QQI', off, len(d), noff) + bytes(entry - 0x14); off += len(d); noff += len(n) + 1
+    return magic + struct.pack('<III', len(files), len(names), 0) + rows + names + b''.join(d for _, d in files)
+nsp_tik = table(b'PFS0', [('aa.nca', b'x' * 0x400), ('0100383012646800000000000000000b.tik', b't' * 0x2c0)], 0x18)
+nsp_meta = table(b'PFS0', [('bb.nca', nca(0x0100383012646000, False)), ('cc.cnmt.nca', nca(0x0100383012646000))], 0x18)
+secure = table(b'HFS0', [('dd.cnmt.nca', nca(0x0100383012647002))], 0x40)
+root = table(b'HFS0', [('secure', secure)], 0x40)
+card = bytearray(0x200); card[0x100:0x104] = b'HEAD'; card[0x130:0x138] = (0x200).to_bytes(8, 'little')
+xci = bytes(card) + root
+blobs = {'n1': nsp_tik, 'n2': nsp_meta, 'x1': xci}
+class R:
+    def __init__(self, f): self.b = blobs[f['id']]; self.size = len(self.b)
+    def read(self, off, n): return self.b[off:off + n]
+pan._Ranged = R
+check('NSP: the title ID from its ticket, no keys needed', pan._probe1({'id': 'n1', 'name': 'a.nsp'}, None) == '0100383012646800')
+check('NSP: the meta NCA header decrypted with header_key', pan._probe1({'id': 'n2', 'name': 'b.nsp'}, KEY) == '0100383012646000')
+check('NSP without a ticket and without keys: not known ("")', pan._probe1({'id': 'n2', 'name': 'b.nsp'}, None) == '')
+check('XCI: the secure partition\'s meta NCA (a DLC here)', pan._probe1({'id': 'x1', 'name': 'c.xci'}, KEY) == '0100383012647002')
 
 # a refresh with the cloud replaced: the old separate entries become one, the converted folder kept (renamed, its build folder inside)
 tree = {'': ([T], []), T: (['nsp主体', 'nsp升级v1.0.1'], []), f'{T}/nsp主体': ([], [games[0][1][0]]), f'{T}/nsp升级v1.0.1': ([], [games[1][1][0]])}

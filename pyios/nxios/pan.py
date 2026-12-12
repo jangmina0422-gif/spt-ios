@@ -348,22 +348,27 @@ def ensure_home(docs):
     return home
 
 
-VARIANT = re.compile(r'(v\d|ver|upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展|本体|主体|整合|合集|base|xci|nsp|nsz|xcz|版本)', re.I)
+VARIANT = re.compile(r'(v\d|ver|upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展|本体|主体|整合|合集|base|xci|nsp|nsz|xcz|版本|历史|旧版|最新|old|latest)', re.I)
 UPDLIKE = re.compile(r'(upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展)', re.I)
 DLCLIKE = re.compile(r'(dlc|aoc|追加|季票|扩展)', re.I)
 UPDVER = re.compile(r'\[v[1-9]\d{4,}\]', re.I)   # 文件名里的版本号：[v0] 是本体，[v65536]、[v131072]… 是更新
 TID_RE = re.compile(r'(?<![0-9a-f])(01[0-9a-f]{14})(?![0-9a-f])', re.I)   # 文件名里的 title ID（[0100383012646000]）
+HEADER_EXTS = ('.nsp', '.nsz', '.xci', '.xcz')
 
 
-def title_of(name, where=''):
+def _kind(t):   # title ID → (本体的 title ID, 'base' | 'upd' | 'dlc')：本体 …000，更新 …800，DLC 是本体 + 0x1000 + 编号
+    low = t & 0xFFF
+    if low == 0: return t, 'base'
+    if low == 0x800: return t - 0x800, 'upd'
+    return (t & ~0xFFF) - 0x1000, 'dlc'
+
+
+def title_of(name, where='', tid=None):
     """一个游戏文件属于哪个游戏、是什么：(本体的 title ID 或 None, 'base' | 'upd' | 'dlc')。
-    文件名里有 title ID 就按它：本体 …000，更新 …800，DLC 是本体 + 0x1000 + 编号；没有就看文件名、再看所在文件夹名里的「更新 / 升级 / 补丁 / DLC」"""
+    先看文件头里读出来的 title ID（tid，probe），再看文件名里的；都没有就看文件名、再看所在的版本文件夹名里的「更新 / 升级 / 补丁 / DLC」"""
+    if tid: return _kind(int(tid, 16))
     m = TID_RE.search(name)
-    if m:
-        t = int(m.group(1), 16); low = t & 0xFFF
-        if low == 0: return t, 'base'
-        if low == 0x800: return t - 0x800, 'upd'
-        return (t & ~0xFFF) - 0x1000, 'dlc'
+    if m: return _kind(int(m.group(1), 16))
     if DLCLIKE.search(name): return None, 'dlc'
     if UPDLIKE.search(name) or UPDVER.search(name): return None, 'upd'
     if DLCLIKE.search(where): return None, 'dlc'
@@ -371,8 +376,7 @@ def title_of(name, where=''):
     return None, 'base'
 
 
-def _variant_only(s):   # 文件夹名只是「nsp主体」「升级补丁 v1.1.0」这种版本说明，不是游戏名
-    return not re.sub(r'[\W_\d]+', '', VARIANT.sub('', s), flags=re.U)
+def _variant_only(s): return not _stem(s)   # 文件夹名只是「nsp主体」「升级补丁 v1.1.0」「2.0.2」「历史版本」这种版本说明，不是游戏名
 
 
 def _stem(s):   # 游戏名：去掉 [..] (..) 【..】、扩展名、版本说明
@@ -383,83 +387,232 @@ def _stem(s):   # 游戏名：去掉 [..] (..) 【..】、扩展名、版本说�
     return s if len(re.sub(r'[\W_\d]+', '', s, flags=re.U)) >= 2 else ''   # 只剩「档」「2」「323」这种：不是游戏名
 
 
-def _folder_groups(games):
-    """按网盘的文件夹分：一个游戏常按版本分成几个子文件夹（例如 Nintendo Switch运动/xci本体、upd-v1.5.0、xci整合v1.5.0）：
-    子文件夹的名字都像版本 / 更新 / 本体时，用上一层的游戏名；更新、DLC 的子文件夹不单独列出，而是并进本体一起下载（整合版本来就带着更新）"""
-    last = lambda p: p.rsplit('/', 1)[-1]
-    up = lambda p: p.rsplit('/', 1)[0] if '/' in p else ''
-    files = dict(games); direct = set(files)
-    kids = {}
-    for pth in files: kids.setdefault(up(pth), []).append(pth)
-    out = []
-    for parent, cs in kids.items():
-        stems = {_stem(last(c)).lower(): _stem(last(c)) for c in cs}; stems.pop('', None)
-        # 子文件夹去掉版本说明后最多一个名字（「塞尔达 本体」「塞尔达 更新」）才是一个游戏；「塞尔达 本体」「马力欧 本体」是同一层里的两个游戏
-        one_game = parent and parent not in direct and all(VARIANT.search(last(c)) for c in cs) and len(stems) <= 1
-        if not one_game:
-            for c in cs: out.append((c, last(c) if c != '网盘根目录' else c, files[c]))
-            continue
-        name = last(parent)
-        if stems and next(iter(stems)) not in name.lower(): name = next(iter(stems.values()))   # 上一层是「Switch游戏」这种合集文件夹：用子文件夹里的游戏名
-        bases = [c for c in cs if not UPDLIKE.search(last(c))]
-        extra = [f for c in cs if c not in bases for f in files[c]]
-        if not bases: out.append((parent, name, extra))
-        elif len(bases) == 1: out.append((parent, name, files[bases[0]] + extra))
-        else:
-            for b in bases: out.append((b, f'{name} · {last(b)}', files[b] + ([] if '整合' in last(b) else extra)))
+def _name_of(s):   # 显示用的游戏名：文件夹名本身（只有方括号时去掉括号）
+    t = _stem(s)
+    if t: return s if not s.startswith(('[', '【')) else (re.sub(r'[\[\]【】]+', ' ', s).strip() or s)
+    return s
+
+
+# ---------------------------------------------------------------- 游戏文件头里的 title ID（NX2Apple frontend/Sources/NXCore/PackageHeaderTitleID.swift 的做法）
+# NSP / NSZ：文件表里的票据（<rights ID>.tik，前 16 位就是 title ID）不用密钥；没有票据时读元数据 NCA（.cnmt.nca）的头，用 prod.keys 的 header_key 解开（AES-128-XTS），
+# 0x210 处是 title ID。XCI / XCZ：卡头 → 根 HFS0 → secure 分区 → 元数据 NCA 的头。只用 HTTP Range 读几百字节到几十 KB，不下载游戏文件；结果记在「网盘」文件夹里，下次刷新不再读
+def _header_key(keys):
+    try:
+        with open(keys, encoding='utf-8', errors='replace') as f: text = f.read(1 << 20)
+    except (OSError, TypeError, ValueError): return None
+    for line in text.splitlines():
+        k, _, v = line.partition('=')
+        if k.strip().lower() == 'header_key':
+            try: b = bytes.fromhex(v.strip())
+            except ValueError: return None
+            return b if len(b) == 32 else None
+    return None
+
+
+def _xts_sector(data, key, sector):   # Nintendo AES-128-XTS 的一个 0x200 扇区（tweak 是大端的扇区号）
+    from Crypto.Cipher import AES
+    t = int.from_bytes(AES.new(key[16:], AES.MODE_ECB).encrypt(sector.to_bytes(16, 'big')), 'little')
+    masks = bytearray()
+    for _ in range(len(data) // 16):
+        masks += t.to_bytes(16, 'little')
+        t <<= 1
+        if t >> 128: t = (t & ((1 << 128) - 1)) ^ 0x87
+    y = AES.new(key[:16], AES.MODE_ECB).decrypt(bytes(a ^ b for a, b in zip(data, masks)))
+    return bytes(a ^ b for a, b in zip(y, masks))
+
+
+def _nca_id(raw, key):
+    """一个 NCA 头（前 0x400 字节）→ (title ID, 是不是元数据 NCA)；解不开时 None"""
+    if len(raw) < 0x400: return None
+    h = raw[0x200:0x400]
+    if h[:4] not in (b'NCA3', b'NCA2'):
+        if not key: return None
+        h = _xts_sector(h, key, 1)
+        if h[:4] not in (b'NCA3', b'NCA2'): return None
+    t = int.from_bytes(h[0x10:0x18], 'little')
+    return (t, h[5] == 1) if t else None
+
+
+class _Ranged:
+    """网盘文件的一小段（HTTP Range）：问一次真正的下载地址，以后直接读那里"""
+    def __init__(self, f): self.api, self.size, self.url = f'{BASE}/cloud/api/files/{f["id"]}/download', int(f.get('size') or 0), None
+    def read(self, off, n):
+        n = max(0, min(n, self.size - off))
+        if n <= 0: return b''
+        for _ in range(3):
+            if self.url is None:
+                st, _ = http().request('GET', self.api, {'Range': 'bytes=0-0'}, None, 60.0)
+                if st == 401: raise PanError('网盘登录过期了：重新登录后再刷新')
+                u = final_url() if st in (200, 206) else ''
+                self.url = u if u and not u.startswith(BASE) else self.api
+            st, body = http().request('GET', self.url, {'Range': f'bytes={off}-{off + n - 1}'}, None, 60.0)
+            if st == 206 and len(body) >= n: return bytes(body[:n])
+            self.url = None
+        raise OSError(f'HTTP {st}')
+
+
+def _table(r, at, entry, limit):
+    """PFS0（entry 0x18）/ HFS0（entry 0x40）文件表 → [(小写的名字, 绝对偏移, 大小)]；不是这种表时 None"""
+    import struct
+    head = r.read(at, 0x8000)
+    magic = b'PFS0' if entry == 0x18 else b'HFS0'
+    if len(head) < 0x10 or head[:4] != magic: return None
+    n, sb = struct.unpack_from('<II', head, 4)
+    if not 0 < n <= 4096 or sb > 1 << 20: return None
+    tb = n * entry + sb
+    if 0x10 + tb > len(head): head = r.read(at, 0x10 + tb)
+    if len(head) < 0x10 + tb: return None
+    start, out = at + 0x10 + tb, []
+    for k in range(n):
+        off, size, no = struct.unpack_from('<QQI', head, 0x10 + k * entry)
+        if no >= sb or start + off > limit: continue
+        name = head[0x10 + n * entry + no:0x10 + tb].split(b'\0', 1)[0].decode('utf-8', 'replace').lower()
+        if name: out.append((name, start + off, size))
     return out
+
+
+def _probe1(f, key):
+    """一个网盘游戏文件的 title ID（16 位十六进制）；认不出 ''；网络出错 None（下次再试）"""
+    r = _Ranged(f); low = f.get('name', '').lower(); ids = []
+    try:
+        if low.endswith(('.nsp', '.nsz')):
+            ents = _table(r, 0, 0x18, r.size) or []
+            for name, _, _ in ents:
+                m = re.fullmatch(r'([0-9a-f]{16})[0-9a-f]{16}\.tik', name)
+                if m: ids.append(int(m.group(1), 16))
+            metas = [(o, z) for name, o, z in ents if name.endswith(('.cnmt.nca', '.cnmt.ncz'))]
+        else:
+            metas = []
+            for base in (0, 0x1000):   # 有的 XCI 前面多 0x1000 字节的卡密钥区
+                card = r.read(base, 0x140)
+                if len(card) < 0x140 or card[0x100:0x104] != b'HEAD': continue
+                root = _table(r, base + int.from_bytes(card[0x130:0x138], 'little'), 0x40, r.size) or []
+                sec = next(((o, z) for name, o, z in root if name == 'secure'), None)
+                if sec: metas = [(o, z) for name, o, z in _table(r, sec[0], 0x40, sec[0] + sec[1]) or [] if name.endswith(('.cnmt.nca', '.cnmt.ncz'))]
+                if metas: break
+        if not ids and key:
+            for o, z in metas[:8]:
+                got = _nca_id(r.read(o, 0x400), key)
+                if got and got[1]: ids.append(got[0])
+    except (OSError, PanError) as e:
+        if '登录' in str(e): raise
+        return None
+    except Exception: return ''
+    if not ids: return ''
+    best = next((t for t in ids if t & 0x1FFF == 0), None) or next((t for t in ids if t & 0xFFF == 0), None) or ids[0]   # 一个文件里本体、更新都有时算本体
+    return f'{best:016X}'
+
+
+def probe(found, keys=None, cache_dir=None, limit=800):
+    """文件名里没有 title ID 的 nsp / nsz / xci / xcz：从文件头读出来，放进 f['tid']（结果按 文件编号:大小 记下来，下次刷新不再读）"""
+    import concurrent.futures
+    key = _header_key(keys) if keys else None
+    cp = os.path.join(cache_dir, '.网盘游戏ID.json') if cache_dir else None
+    try: cache = json.load(open(cp, encoding='utf-8')) if cp else {}
+    except (OSError, ValueError): cache = {}
+    if not isinstance(cache, dict): cache = {}
+    ck = lambda f: f'{f.get("id")}:{int(f.get("size") or 0)}:{"k" if key else "-"}'
+    files = [f for _, fs in found for f in fs]
+    todo = [f for f in files if not TID_RE.search(f.get('name', '')) and f.get('name', '').lower().endswith(HEADER_EXTS)
+            and ck(f) not in cache and not (key and cache.get(ck(f)[:-1] + '-'))][:limit]
+    if todo:
+        say(f'读 {len(todo)} 个游戏文件的文件头认游戏（title ID）：只读几 KB，不下载' + ('' if key else '；没找到 prod.keys，xci 和没有票据的 nsp 认不出'))
+        t0, done = time.time(), 0
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            for f, t in zip(todo, ex.map(lambda f: _probe1(f, key), todo)):
+                done += 1
+                if t is not None: cache[ck(f)] = t
+                if time.time() - t0 > 2: say(f'  文件头：{done} / {len(todo)}'); t0 = time.time()
+        if cp:
+            try:
+                with open(cp, 'w', encoding='utf-8') as o: json.dump(cache, o)
+            except OSError: pass
+    n = 0
+    for f in files:
+        t = cache.get(ck(f)) or cache.get(ck(f)[:-1] + '-')
+        if t: f['tid'] = t; n += 1
+    if n: say(f'从文件头认出 {n} 个游戏文件是哪个游戏')
+    return n
+
+
+# ---------------------------------------------------------------- 分组：一个游戏一项
+def _root(path):
+    """游戏文件所在文件夹往上找「游戏文件夹」：跳过「本体」「更新」「2.0.2」「历史版本」这种只是版本说明的文件夹。
+    → (游戏文件夹, 中间那几层版本文件夹)"""
+    if path == '网盘根目录': return path, ''
+    parts = path.split('/'); below = []
+    while len(parts) > 1 and _variant_only(parts[-1]): below.insert(0, parts.pop())
+    return '/'.join(parts), '/'.join(below)
 
 
 def group(games):
-    """网盘里放游戏文件的文件夹 → 转换器里的游戏 [(网盘路径, 显示名, 文件…)]，一个游戏一项：
-    1. 先按文件夹分（_folder_groups）；
-    2. 一个文件夹里放着几个游戏（文件名里有不同的 title ID）就拆开，一个游戏一项；
-    3. 同一个游戏分在几个文件夹里（本体一个、更新 / DLC 另一个；文件名里 title ID 相同，或者是同一层里去掉「本体 / 更新…」后同名的文件夹）就合起来：
-       更新、DLC 并进本体那一项一起转换（整合版本来就带着更新，不再加）；本体有 nsp、xci 两份时各一项，都带上更新"""
+    """网盘里放游戏文件的文件夹 → 转换器里的游戏 [(记录用的网盘路径, 显示名, 文件…)]，一个游戏一项：
+    1. 每个文件属于哪个游戏：文件头 / 文件名里的 title ID（本体 …000、更新 …800、DLC），没有就看「游戏文件夹」（往上跳过「本体」「更新 / 2.0.2」这种版本文件夹）；
+    2. 一个游戏文件夹里有几个游戏（不同的 title ID，或名字不一样的几个本体）就拆开；
+    3. 同一个游戏分在几个文件夹里（title ID 相同，或者同一层里去掉「本体 / 更新…」后同名）就合起来：更新、DLC 并进本体那一项（整合版本来就带着更新，不再加）；
+       本体在几个不同的子文件夹里（nsp 一份、xci 一份）时各一项，都带上更新"""
     import collections, difflib
     last = lambda p: p.rsplit('/', 1)[-1]
     up = lambda p: p.rsplit('/', 1)[0] if '/' in p else ''
-    ent = []
-    for key, name, files in _folder_groups(games):   # 2. 拆开放在一起的几个游戏
-        by = collections.OrderedDict()
-        for f in files: by.setdefault(title_of(f.get('name', ''), last(key))[0], []).append(f)
-        tids = [g for g in by if g is not None]
-        if len(tids) < 2: ent.append((key, name, files)); continue
-        rest = []
-        for f in by.pop(None, []):   # 没有 title ID 的文件：跟名字最像的那个游戏走
-            n = _stem(f.get('name', '')).lower()
-            best = max(tids, key=lambda g: max(difflib.SequenceMatcher(None, n, _stem(x.get('name', '')).lower()).ratio() for x in by[g]))
-            sc = max(difflib.SequenceMatcher(None, n, _stem(x.get('name', '')).lower()).ratio() for x in by[best])
-            (by[best] if sc >= 0.6 else rest).append(f)
-        for g in tids:
-            b = next((x for x in by[g] if title_of(x.get('name', ''))[1] == 'base'), by[g][0])
-            ent.append((f'{key}#{g:016X}', _stem(b.get('name', '')) or f'{name} · {g:016X}', by[g]))
-        if rest: ent.append((key, name, rest))
-    info = []
-    for key, name, files in ent:
-        kinds = [title_of(f.get('name', ''), last(key)) for f in files]
-        c = collections.Counter(g for g, _ in kinds if g is not None)
-        if c: ident = ('tid', c.most_common(1)[0][0])
-        else:
-            st = _stem(last(key)).lower()
-            ident = ('name', up(key), st) if len(st) >= 2 and key != '网盘根目录' else ('key', key)
-        info.append((key, name, files, ident, any(k == 'base' for _, k in kinds)))
+    sim = lambda a, b: difflib.SequenceMatcher(None, _stem(a).lower(), _stem(b).lower()).ratio()
+    roots = collections.OrderedDict()
+    for p, fs in games:
+        r, below = _root(p)
+        for f in fs:
+            g, k = title_of(f.get('name', ''), (last(r) + '/' + below) if r != '网盘根目录' else below, f.get('tid'))   # 「塞尔达 更新」「nsp升级v1.0.1」：文件夹名说了是更新
+            roots.setdefault(r, []).append([f, p, g, k])
+    cl = []   # [记录用的路径, 显示名, 游戏ID或None, [[文件, 所在文件夹, ID, 种类]…], 合并用的名字]
+    for r, recs in roots.items():
+        nm = r if r == '网盘根目录' else _name_of(last(r))
+        gids = list(dict.fromkeys(x[2] for x in recs if x[2] is not None))
+        bases = [x for x in recs if x[2] is None and x[3] == 'base']
+        stems = []   # 没有 ID 的本体按名字分成几个游戏（名字很像的算一个）
+        for x in bases:
+            if not any(sim(x[0]['name'], y[0]['name']) >= 0.6 for y in stems): stems.append(x)
+        if len(gids) + (1 if stems else 0) <= 1 and len(stems) <= 1:   # 一个游戏
+            cl.append([r, nm, gids[0] if gids else None, recs, _stem(last(r)).lower()]); continue
+        parts = collections.OrderedDict((g, []) for g in gids)
+        seeds = {g: [x for x in recs if x[2] == g] for g in gids}
+        for y in stems: parts[('stem', y[0]['name'])] = []; seeds[('stem', y[0]['name'])] = [y]
+        def score(x, g): return max((sim(x[0]['name'], z[0]['name']) for z in seeds[g]), default=0)
+        for x in recs:
+            if x[2] is not None: parts[x[2]].append(x); continue
+            best = max(seeds, key=lambda g: score(x, g)) if seeds else None
+            parts.setdefault(best if best is not None and score(x, best) >= 0.4 else ('rest',), []).append(x)
+        for g, xs in parts.items():
+            if not xs: continue
+            b = next((x for x in xs if x[3] == 'base'), xs[0])
+            tag = f'{g:016X}' if isinstance(g, int) else _stem(b[0]['name']) or 'other'
+            cl.append([f'{r}#{tag}', _stem(b[0]['name']) or f'{nm} · {tag}', g if isinstance(g, int) else None, xs, _stem(b[0]['name']).lower()])
+    # 3. 合起来：同一个 ID；没有 ID 的按 同一层 + 去掉版本说明后的名字
     by = collections.OrderedDict()
-    for e in info: by.setdefault(e[3], []).append(e)
+    for c in cl:
+        ident = ('tid', c[2]) if c[2] is not None else (('name', up(c[0].split('#')[0]), c[4]) if len(c[4]) >= 2 else ('key', c[0]))
+        by.setdefault(ident, []).append(c)
     out = []
-    for ident, es in by.items():   # 3. 合起来
-        if len(es) == 1: out.append(es[0][:3]); continue
-        bases = [e for e in es if e[4]]; extras = [f for e in es if not e[4] for f in e[2]]
-        if not bases: out.append((es[0][0], es[0][1], [f for e in es for f in e[2]])); continue
-        for key, name, files, _, _ in bases:
-            if len(bases) == 1 and extras:   # 只剩一份本体：显示名去掉「 · nsp主体」这种版本说明
-                if ' · ' in name and _variant_only(name.rsplit(' · ', 1)[1]): name = name.rsplit(' · ', 1)[0]
-                elif _variant_only(name) and up(key): name = last(up(key))
-                elif ident[0] == 'name': name = _stem(last(key)) or name   # 「塞尔达 本体」+「塞尔达 更新」→「塞尔达」
-            whole = '整合' in key or any('整合' in f.get('name', '') for f in files)
-            have = {f.get('id') for f in files}
-            out.append((key, name, files + ([] if whole else [f for f in extras if f.get('id') not in have])))
-    return out
+    for ident, cs in by.items():
+        recs = [x for c in cs for x in c[3]]
+        basedirs = list(dict.fromkeys(x[1] for x in recs if x[3] == 'base'))
+        extras = [x for x in recs if x[3] != 'base']
+        if not basedirs:   # 只有更新 / DLC：一项
+            out.append((cs[0][0], cs[0][1], [x[0] for x in recs])); continue
+        home = list(next(c for c in cs if any(x[3] == 'base' for x in c[3])))   # 放着本体的那一项：用它的路径和名字
+        if ident[0] == 'name' and len(cs) > 1: home[1] = _stem(last(home[0].split('#')[0])) or home[1]   # 「塞尔达 本体」+「塞尔达 更新」→「塞尔达」
+        if len(basedirs) == 1 or len({_root(d)[0] for d in basedirs}) == len(basedirs) == 1:
+            files = [x[0] for x in recs if x[3] == 'base'] + [x[0] for x in extras]
+            out.append((home[0], home[1], files)); continue
+        for d in basedirs:   # 本体在几个子文件夹里（xci本体 / xci整合…）：各一项
+            mine = [x[0] for x in recs if x[3] == 'base' and x[1] == d]
+            whole = '整合' in d or any('整合' in f.get('name', '') for f in mine)
+            out.append((d, f'{home[1]} · {last(d)}', mine + ([] if whole else [x[0] for x in extras])))
+    seen, uniq = set(), []
+    for k, n, fs in out:   # 记录用的路径不重复，文件不重复
+        while k in seen: k += '#'
+        seen.add(k); ids = set(); keep = []
+        for f in fs:
+            if f.get('id') not in ids: ids.add(f.get('id')); keep.append(f)
+        uniq.append((k, n, keep))
+    return uniq
 
 
 def adopt(docs, games):
@@ -520,17 +673,35 @@ def mark_local(docs):
     return n
 
 
-def refresh(docs):
+def _find_keys(docs):   # 转换器最上层的密钥（App 的找法：prod.keys，或名字里带 .keys 的文件）
+    try: names = sorted(os.listdir(docs), key=lambda n: (n.lower() != 'prod.keys', 'prod' not in n.lower()))
+    except OSError: return None
+    for n in names:
+        low = n.lower()
+        if (low == 'prod.keys' or low.endswith(('.keys', '.keys.txt'))) and 'title' not in low and os.path.isfile(os.path.join(docs, n)): return os.path.join(docs, n)
+    return None
+
+
+def refresh(docs, keys=None):
     """对「网盘」点转换：登录、找游戏、在转换器文件夹里建占位"""
     home = ensure_home(docs)
     me = login(home)
     say(f'网盘已登录：{me.get("username") or me.get("name") or ""}'.rstrip('：'))
     found = find_games()
     where = {f.get('id'): p for p, fs in found for f in fs}   # 每个文件在网盘的哪个文件夹（一个游戏的文件可能分在几个文件夹里）
+    try: probe(found, keys if keys and os.path.isfile(keys) else _find_keys(docs), home)   # 文件名里没有 title ID 的：读文件头认（NX2Apple 的做法）
+    except PanError: raise
+    except Exception as e: say(f'（读文件头认游戏没成功，这次按文件名和文件夹分：{e}）')
     games = group(found)
     try:
         with open(os.path.join(home, '网盘文件清单.txt'), 'w', encoding='utf-8') as f:
             f.write('网盘里的全部文件夹和文件（标「游戏」的是认得的游戏文件：' + ' '.join(GAME_EXTS) + '）\n\n' + '\n'.join(LISTING) + '\n')
+            f.write('\n转换器里的游戏（一个游戏一项：本体、更新、DLC 合在一起）\n\n')
+            for k, n, fs in games:
+                f.write(f'[{n}]  （网盘：{k}）\n')
+                for x in fs:
+                    t, kind = title_of(x.get('name', ''), '', x.get('tid'))
+                    f.write(f'  {dict(base="本体", upd="更新", dlc="DLC")[kind]}  {x.get("name")}' + (f'  [{x["tid"]}]' if x.get('tid') else '') + '\n')
     except OSError: pass
     keys = {k for k, _, _ in games}
     adopted = adopt(docs, games)   # 以前分开列的本体 / 更新：合成一项后接着用原来的文件夹
@@ -1038,7 +1209,7 @@ def unpack_sfx(nsp_dir, f, docs, home, bundle=None, path=''):
 class _Local(Exception): pass
 
 
-def before_build(nsp_dir, bundle=None):
+def before_build(nsp_dir, bundle=None, keys=None):
     """app.py 在转换前调用。返回：('home', rc) = 这是「网盘」入口，已处理，不打包；('game', 占位文件挪走后的路径, 边读边转或 None) = 照常转换；None = 普通游戏"""
     docs = os.path.dirname(os.path.normpath(nsp_dir))
     try: ensure_home(docs)
@@ -1054,7 +1225,7 @@ def before_build(nsp_dir, bundle=None):
     st = None
     kind = mark['minatool_pan']
     try:
-        if kind == 'home': return 'home', refresh(docs)
+        if kind == 'home': return 'home', refresh(docs, keys)
         if kind == 'local': raise _Local
         home = ensure_home(docs)
         login(home)   # 登录过期时用账号密码重新登录

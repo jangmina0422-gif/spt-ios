@@ -345,7 +345,7 @@ installed = False
 
 
 def install(bin_dir=None):
-    """Put the emulation in place (once): subprocess, sys.stdout / stderr / argv, os.environ, shutil.which, thread inheritance, process pools → thread pools"""
+    """Put the emulation in place (once): subprocess, sys.stdout / stderr / argv, os.environ, shutil.which, thread inheritance, process pools → thread pools, Capstone handles per thread"""
     global installed, BIN_DIR, _real_which
     if installed: return
     installed = True
@@ -390,6 +390,7 @@ def install(bin_dir=None):
         return signal.SIG_DFL
     signal.signal = sig
     from . import pools; pools.install()
+    from . import cs_threads; cs_threads.install()   # the pools' threads share the engine's Capstone objects: one handle per thread, as each forked worker has its own
 
 
 def placeholders():

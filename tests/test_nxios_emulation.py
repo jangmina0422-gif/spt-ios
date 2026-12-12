@@ -4,6 +4,7 @@
 #   conversions in one app session: a fresh import of the engine (dmsh_facts reads the game's table at import), tool_lock's own check kept
 #   exec: patch_nso.py restarts itself with os.execve (a game whose code needs a far front); getpid: each process its own number
 #   process groups: proc_group.run_parallel / Group (straggler check) with emulated pids
+#   Capstone: one handle per thread (the rewriter's pool is threads here; a shared handle decodes wrongly)
 #   commands: zstd -d -c (shader_split.py nlg4_unzs), clang++ (lzham.py: an error, not a crash), xattr -p, communicate with large input and output
 # python3.14 tests/test_nxios_emulation.py   (3.14: compression.zstd, as the app's Python)
 import os, shutil, subprocess, sys, tempfile, threading
@@ -99,6 +100,23 @@ sys.exit(3)
     res = {}
     t = threading.Thread(target=lambda: res.update(r=subprocess.run(['zstd', '-q', '-c', '-1'], input=big, capture_output=True)), daemon=True); t.start(); t.join(30)
     check('communicate: 1 MB in and out without a deadlock', not t.is_alive() and res['r'].returncode == 0)
+    try:   # the rewriter's workers are threads here: one Capstone object decoded from many threads at once (patch_nso.py in_parallel)
+        import capstone, struct, random
+        md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM); md.detail = True
+        words = [0x7100051f, 0xb9400809, 0x885ffe68, 0x8809fe7f, 0x54ffffe1, 0x35ffffe8, 0xf9000be1, 0xa9bf7bfd]
+        sig = lambda i: (i.mnemonic, i.op_str, [o.type for o in i.operands])
+        ref = {w: sig(next(md.disasm(struct.pack('<I', w), 0x1000))) for w in words}
+        wrong = []
+        def dec(seed):
+            r = random.Random(seed)
+            for _ in range(5000):
+                w = r.choice(words)
+                if sig(next(md.disasm(struct.pack('<I', w), 0x1000))) != ref[w]: wrong.append(hex(w)); return
+        ts = [threading.Thread(target=dec, args=(k,)) for k in range(8)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        check('Capstone from 8 threads at once: every instruction decoded right (a handle per thread)', not wrong, f'{len(wrong)} wrong')
+    except ImportError: print('skip: no capstone')
     try: subprocess.run(['nxios-no-such-program']); missing = False
     except FileNotFoundError: missing = True
     check('an unknown program is FileNotFoundError, as on a Mac', missing)

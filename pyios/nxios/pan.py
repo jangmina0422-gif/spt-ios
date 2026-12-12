@@ -338,19 +338,49 @@ def ensure_home(docs):
 1. 登录（第一次，或者登录过期后）：MinaTool App 云盘页点「网页登录码」，在“文件”App 里把本文件夹里的「登录码.txt」改名成那个码（例如 ABCD-2345.txt）。
    也可以放一个「网盘账号.txt」，内容两行：账号=你的账号  密码=你的密码（明文保存在本机）。
 2. 回到转换器，下拉刷新，对「{HOME}」点「转换」：这一步不打包，只是读网盘。网盘里每个放着游戏文件（nsp/nsz/xci/xcz/nup，或下载站的 .exe 自解压包）的文件夹，
-   都会在转换器里出现一个同名文件夹（里面的 {MARK} 是个记录，不是游戏）。一个游戏的本体、更新、DLC 要放在网盘的同一个文件夹里。
+   都会在转换器里出现一个同名文件夹（里面的 {MARK} 是个记录，不是游戏）。一个游戏的本体、更新、DLC 合成一项：文件名里有 title ID（例如 [0100…000] / [0100…800]）就按它认，
+   没有就按文件夹名（同一个游戏文件夹下的「本体 / 主体」「更新 / 升级 / 补丁」「DLC」子文件夹）认。
 3. 下拉刷新，对想玩的游戏点「转换」：转换时直接从网盘读游戏文件，不下载到本机（转换器要一直开着）；这样做不了时自动改成先下载。
 ''')
     return home
 
 
-VARIANT = re.compile(r'(v\d|ver|upd|update|更新|补丁|dlc|aoc|追加|本体|整合|合集|base|xci|nsp|nsz|xcz|版本)', re.I)
-UPDLIKE = re.compile(r'(upd|update|更新|补丁|dlc|aoc|追加)', re.I)
+VARIANT = re.compile(r'(v\d|ver|upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展|本体|主体|整合|合集|base|xci|nsp|nsz|xcz|版本)', re.I)
+UPDLIKE = re.compile(r'(upd|update|patch|更新|升级|补丁|dlc|aoc|追加|季票|扩展)', re.I)
+DLCLIKE = re.compile(r'(dlc|aoc|追加|季票|扩展)', re.I)
+UPDVER = re.compile(r'\[v[1-9]\d{4,}\]', re.I)   # 文件名里的版本号：[v0] 是本体，[v65536]、[v131072]… 是更新
+TID_RE = re.compile(r'(?<![0-9a-f])(01[0-9a-f]{14})(?![0-9a-f])', re.I)   # 文件名里的 title ID（[0100383012646000]）
 
 
-def group(games):
-    """网盘里放游戏文件的文件夹 → 转换器里的游戏 [(网盘路径, 显示名, 文件…)]。
-    一个游戏常按版本分成几个子文件夹（例如 Nintendo Switch运动/xci本体、upd-v1.5.0、xci整合v1.5.0）：
+def title_of(name, where=''):
+    """一个游戏文件属于哪个游戏、是什么：(本体的 title ID 或 None, 'base' | 'upd' | 'dlc')。
+    文件名里有 title ID 就按它：本体 …000，更新 …800，DLC 是本体 + 0x1000 + 编号；没有就看文件名、再看所在文件夹名里的「更新 / 升级 / 补丁 / DLC」"""
+    m = TID_RE.search(name)
+    if m:
+        t = int(m.group(1), 16); low = t & 0xFFF
+        if low == 0: return t, 'base'
+        if low == 0x800: return t - 0x800, 'upd'
+        return (t & ~0xFFF) - 0x1000, 'dlc'
+    if DLCLIKE.search(name): return None, 'dlc'
+    if UPDLIKE.search(name) or UPDVER.search(name): return None, 'upd'
+    if DLCLIKE.search(where): return None, 'dlc'
+    if UPDLIKE.search(where): return None, 'upd'
+    return None, 'base'
+
+
+def _variant_only(s):   # 文件夹名只是「nsp主体」「升级补丁 v1.1.0」这种版本说明，不是游戏名
+    return not re.sub(r'[\W_\d]+', '', VARIANT.sub('', s), flags=re.U)
+
+
+def _stem(s):   # 游戏名：去掉 [..] (..) 【..】、扩展名、版本说明
+    s = re.sub(r'\.(nsp|nsz|xci|xcz|nup|exe)$', '', s, flags=re.I)
+    s = re.sub(r'[\[\(（【][^\]\)）】]*[\]\)）】]', ' ', s)
+    s = re.sub(r'\bv?\d+(\.\d+)+\b', ' ', s, flags=re.I)
+    return re.sub(r'[\s_\-·.]+', ' ', VARIANT.sub(' ', s)).strip()
+
+
+def _folder_groups(games):
+    """按网盘的文件夹分：一个游戏常按版本分成几个子文件夹（例如 Nintendo Switch运动/xci本体、upd-v1.5.0、xci整合v1.5.0）：
     子文件夹的名字都像版本 / 更新 / 本体时，用上一层的游戏名；更新、DLC 的子文件夹不单独列出，而是并进本体一起下载（整合版本来就带着更新）"""
     last = lambda p: p.rsplit('/', 1)[-1]
     up = lambda p: p.rsplit('/', 1)[0] if '/' in p else ''
@@ -359,11 +389,14 @@ def group(games):
     for pth in files: kids.setdefault(up(pth), []).append(pth)
     out = []
     for parent, cs in kids.items():
-        one_game = parent and parent not in direct and all(VARIANT.search(last(c)) for c in cs)
+        stems = {_stem(last(c)).lower(): _stem(last(c)) for c in cs}; stems.pop('', None)
+        # 子文件夹去掉版本说明后最多一个名字（「塞尔达 本体」「塞尔达 更新」）才是一个游戏；「塞尔达 本体」「马力欧 本体」是同一层里的两个游戏
+        one_game = parent and parent not in direct and all(VARIANT.search(last(c)) for c in cs) and len(stems) <= 1
         if not one_game:
             for c in cs: out.append((c, last(c) if c != '网盘根目录' else c, files[c]))
             continue
         name = last(parent)
+        if stems and next(iter(stems)) not in name.lower(): name = next(iter(stems.values()))   # 上一层是「Switch游戏」这种合集文件夹：用子文件夹里的游戏名
         bases = [c for c in cs if not UPDLIKE.search(last(c))]
         extra = [f for c in cs if c not in bases for f in files[c]]
         if not bases: out.append((parent, name, extra))
@@ -371,6 +404,82 @@ def group(games):
         else:
             for b in bases: out.append((b, f'{name} · {last(b)}', files[b] + ([] if '整合' in last(b) else extra)))
     return out
+
+
+def group(games):
+    """网盘里放游戏文件的文件夹 → 转换器里的游戏 [(网盘路径, 显示名, 文件…)]，一个游戏一项：
+    1. 先按文件夹分（_folder_groups）；
+    2. 一个文件夹里放着几个游戏（文件名里有不同的 title ID）就拆开，一个游戏一项；
+    3. 同一个游戏分在几个文件夹里（本体一个、更新 / DLC 另一个；文件名里 title ID 相同，或者是同一层里去掉「本体 / 更新…」后同名的文件夹）就合起来：
+       更新、DLC 并进本体那一项一起转换（整合版本来就带着更新，不再加）；本体有 nsp、xci 两份时各一项，都带上更新"""
+    import collections, difflib
+    last = lambda p: p.rsplit('/', 1)[-1]
+    up = lambda p: p.rsplit('/', 1)[0] if '/' in p else ''
+    ent = []
+    for key, name, files in _folder_groups(games):   # 2. 拆开放在一起的几个游戏
+        by = collections.OrderedDict()
+        for f in files: by.setdefault(title_of(f.get('name', ''), last(key))[0], []).append(f)
+        tids = [g for g in by if g is not None]
+        if len(tids) < 2: ent.append((key, name, files)); continue
+        rest = []
+        for f in by.pop(None, []):   # 没有 title ID 的文件：跟名字最像的那个游戏走
+            n = _stem(f.get('name', '')).lower()
+            best = max(tids, key=lambda g: max(difflib.SequenceMatcher(None, n, _stem(x.get('name', '')).lower()).ratio() for x in by[g]))
+            sc = max(difflib.SequenceMatcher(None, n, _stem(x.get('name', '')).lower()).ratio() for x in by[best])
+            (by[best] if sc >= 0.6 else rest).append(f)
+        for g in tids:
+            b = next((x for x in by[g] if title_of(x.get('name', ''))[1] == 'base'), by[g][0])
+            ent.append((f'{key}#{g:016X}', _stem(b.get('name', '')) or f'{name} · {g:016X}', by[g]))
+        if rest: ent.append((key, name, rest))
+    info = []
+    for key, name, files in ent:
+        kinds = [title_of(f.get('name', ''), last(key)) for f in files]
+        c = collections.Counter(g for g, _ in kinds if g is not None)
+        if c: ident = ('tid', c.most_common(1)[0][0])
+        else:
+            st = _stem(last(key)).lower()
+            ident = ('name', up(key), st) if len(st) >= 2 and key != '网盘根目录' else ('key', key)
+        info.append((key, name, files, ident, any(k == 'base' for _, k in kinds)))
+    by = collections.OrderedDict()
+    for e in info: by.setdefault(e[3], []).append(e)
+    out = []
+    for ident, es in by.items():   # 3. 合起来
+        if len(es) == 1: out.append(es[0][:3]); continue
+        bases = [e for e in es if e[4]]; extras = [f for e in es if not e[4] for f in e[2]]
+        if not bases: out.append((es[0][0], es[0][1], [f for e in es for f in e[2]])); continue
+        for key, name, files, _, _ in bases:
+            if len(bases) == 1 and extras:   # 只剩一份本体：显示名去掉「 · nsp主体」这种版本说明
+                if ' · ' in name and _variant_only(name.rsplit(' · ', 1)[1]): name = name.rsplit(' · ', 1)[0]
+                elif _variant_only(name) and up(key): name = last(up(key))
+                elif ident[0] == 'name': name = _stem(last(key)) or name   # 「塞尔达 本体」+「塞尔达 更新」→「塞尔达」
+            whole = '整合' in key or any('整合' in f.get('name', '') for f in files)
+            have = {f.get('id') for f in files}
+            out.append((key, name, files + ([] if whole else [f for f in extras if f.get('id') not in have])))
+    return out
+
+
+def adopt(docs, games):
+    """以前分开列的同一个游戏（例如本体「… · nsp主体」一项、更新另一项）现在合成了一项：本机已经有的文件夹（转换过的缓存在里面）接着用，
+    记录改成新的那一项，不当成网盘里没有了删掉。返回 {网盘路径: 本机文件夹名}"""
+    keys = {k for k, _, _ in games}
+    taken, old = set(), []
+    for n in os.listdir(docs):
+        d = os.path.join(docs, n); mk = _read_mark(os.path.join(d, MARK))
+        if not (mk and mk.get('minatool_pan') == 'game' and mk.get('path')): continue
+        if mk['path'] in keys: taken.add(mk['path'])
+        else: old.append((n, mk))
+    old.sort(key=lambda x: -sum(int(f.get('size') or 0) for f in x[1].get('files') or []))   # 放着本体的（最大的）先认领
+    moved = {}
+    for n, mk in old:
+        ids = {f.get('id') for f in mk.get('files') or []} - {None}
+        if not ids: continue
+        cand = [k for k, _, files in games if k not in taken and ids <= {f.get('id') for f in files}]
+        if len(cand) != 1: continue
+        mk['path'] = cand[0]; taken.add(cand[0]); moved[cand[0]] = n
+        try:
+            with open(os.path.join(docs, n, MARK), 'w', encoding='utf-8') as f: json.dump(mk, f, ensure_ascii=False, indent=1)
+        except OSError: pass
+    return moved
 
 
 def restore_asides(docs):
@@ -412,13 +521,16 @@ def refresh(docs):
     home = ensure_home(docs)
     me = login(home)
     say(f'网盘已登录：{me.get("username") or me.get("name") or ""}'.rstrip('：'))
-    games = group(find_games())
+    found = find_games()
+    where = {f.get('id'): p for p, fs in found for f in fs}   # 每个文件在网盘的哪个文件夹（一个游戏的文件可能分在几个文件夹里）
+    games = group(found)
     try:
         with open(os.path.join(home, '网盘文件清单.txt'), 'w', encoding='utf-8') as f:
             f.write('网盘里的全部文件夹和文件（标「游戏」的是认得的游戏文件：' + ' '.join(GAME_EXTS) + '）\n\n' + '\n'.join(LISTING) + '\n')
     except OSError: pass
     keys = {k for k, _, _ in games}
-    gone = prune(docs, keys) if COMPLETE else 0
+    adopted = adopt(docs, games)   # 以前分开列的本体 / 更新：合成一项后接着用原来的文件夹
+    gone = prune(docs, keys, {f.get('id') for _, _, fs in games for f in fs}) if COMPLETE else 0
     if not games: say('网盘里没有找到游戏文件（nsp / nsz / xci / xcz / nup）' + (f'；已去掉 {gone} 个网盘里没有了的游戏' if gone else '')); return 0
     local = {}   # 网盘路径 → 已有的本地文件夹（转换完文件夹可能被改成了游戏名）
     for n in os.listdir(docs):
@@ -432,7 +544,8 @@ def refresh(docs):
         while name.lower() in used or (name != local.get(key) and name in local.values()): name = f'{base} ({k})'; k += 1
         if key in local and local[key] != name:
             old = os.path.join(docs, local[key])
-            if os.listdir(old) == [MARK] and not os.path.exists(os.path.join(docs, name)):   # 还没下载过：换成现在的名字
+            fresh = os.listdir(old) == [MARK] or (key in adopted and not any(x.lower().endswith(KEEP_EXTS) for x in os.listdir(old)))   # 还没下载过，或刚合并、还没做好 IPA
+            if fresh and not os.path.exists(os.path.join(docs, name)):   # 换成现在的名字
                 os.replace(old, os.path.join(docs, name)); say(f'  {local[key]} 改名为 {name}')
             else: name = local[key]   # 已经下载过 / 转换过（文件夹可能被改成了游戏名）：保留原来的文件夹，只更新要下载的文件
         used.add(name.lower())
@@ -445,7 +558,7 @@ def refresh(docs):
         new_games += key not in local
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, MARK), 'w', encoding='utf-8') as f:
-            json.dump({'minatool_pan': 'game', 'path': key, 'files': [{'id': x['id'], 'name': x['name'], 'size': int(x.get('size') or 0)} for x in files]}, f, ensure_ascii=False, indent=1)
+            json.dump({'minatool_pan': 'game', 'path': key, 'files': [{'id': x['id'], 'name': x['name'], 'size': int(x.get('size') or 0), 'dir': where.get(x['id'], key)} for x in files]}, f, ensure_ascii=False, indent=1)
         say(f'  {name}：{len(files)} 个文件，{total / 2**30:.2f} GB（网盘：{key}）')
     say(f'网盘里共 {len(games)} 个游戏：新增 {new_games} 个，去掉 {gone} 个网盘里没有了的。对想要的游戏点「转换」：直接从云盘边读边转（不下载游戏文件）')
     return 0
@@ -455,7 +568,7 @@ KEEP_EXTS = ('.ipa',)            # 网盘里没有了的游戏：这些是做好
 KEEP_DIRS = ('拷进游戏App的文件',)   # nxios.app.SEPARATE_DIR（外置游戏数据）
 
 
-def prune(docs, keys):
+def prune(docs, keys, inside=frozenset()):
     """每次刷新网盘：网盘里已经没有的游戏，从转换器列表里去掉——删掉它的占位、从网盘下载 / 解出来的游戏文件、工作文件和缓存。
     文件夹里做好的 IPA、外置游戏数据、自己放进去的游戏文件不删（文件夹留着，只是不再当成网盘游戏列出来）；什么都没留下就整个文件夹删掉"""
     gone = 0
@@ -484,7 +597,8 @@ def prune(docs, keys):
                     try: os.remove(p)
                     except OSError: pass
             say(f'  {n}：网盘里没有了，已从列表去掉（留下了 {"、".join(keep[:3])}{" 等" if len(keep) > 3 else ""}）')
-        if not keep: say(f'  {n}：网盘里没有了，已删掉')
+        merged = bool(mk.get('files')) and all(f.get('id') in inside for f in mk['files'])
+        if not keep: say(f'  {n}：并进了同一个游戏的那一项（本体、更新、DLC 现在列在一起）' if merged else f'  {n}：网盘里没有了，已删掉')
         gone += 1
     return gone
 
@@ -833,18 +947,21 @@ def recheck(nsp_dir, mark):
     按编号找不到就按名字找，找到了改记录接着用；都找不到就说清楚是哪个文件"""
     path, files = mark.get('path') or '', mark.get('files') or []
     if not files: return mark
+    now, lost = [], []
     try:
-        fid = _walk(path)
-        if fid is not None:
-            folders, now, _ = browse(fid)
-            if not all(any(x.get('id') == f['id'] for x in now) for f in files):   # 一个游戏分几个子文件夹放时，文件在下一层
+        for d in dict.fromkeys(f.get('dir') or path for f in files):   # 刷新时记下的每个文件所在的文件夹（旧记录没有：都按游戏的文件夹找）
+            fid = _walk(d)
+            if fid is None: lost.append(d); continue
+            folders, got, _ = browse(fid); now += got
+            mine = [f for f in files if (f.get('dir') or path) == d]
+            if not all(any(x.get('id') == f['id'] for x in got) for f in mine):   # 一个游戏分几个子文件夹放时，文件在下一层
                 for sub in folders:
-                    if sub.get('id'): now = now + browse(sub['id'])[1]
+                    if sub.get('id'): now += browse(sub['id'])[1]
     except Exception as e:   # 列不出来（网不好之类）就照旧按记下的编号读，不在这里卡住
         say(f'（转换前核对网盘文件没成功，照旧接着转：{e}）')
         return mark
-    if fid is None:
-        raise PanError(f'网盘里找不到这个游戏的文件夹「{path}」了（改名、移走或者删掉了）：对「{HOME}」点一下「转换」刷新游戏列表，再转换这个游戏')
+    if lost and not now:
+        raise PanError(f'网盘里找不到这个游戏的文件夹「{lost[0]}」了（改名、移走或者删掉了）：对「{HOME}」点一下「转换」刷新游戏列表，再转换这个游戏')
     by_id = {x.get('id'): x for x in now}
     out, changed = [], []
     for f in files:
@@ -855,7 +972,7 @@ def recheck(nsp_dir, mark):
             if len(same) != 1:
                 raise PanError(f'网盘里找不到「{f["name"]}」了（删掉、改名或者移到别的文件夹了）：对「{HOME}」点一下「转换」刷新游戏列表，再转换这个游戏')
             x = same[0]; changed.append(f['name'])
-        out.append({'id': x['id'], 'name': x.get('name') or f['name'], 'size': int(x.get('size') or f['size'])})
+        out.append({'id': x['id'], 'name': x.get('name') or f['name'], 'size': int(x.get('size') or f['size']), **({'dir': f['dir']} if f.get('dir') else {})})
     if changed:
         say('网盘里这些文件重新上传过（网盘给了新编号），改用新的：' + '、'.join(changed))
         mark = dict(mark, files=out)
@@ -938,7 +1055,7 @@ def before_build(nsp_dir, bundle=None):
         home = ensure_home(docs)
         login(home)   # 登录过期时用账号密码重新登录
         mark = recheck(nsp_dir, mark)
-        for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home, bundle, mark.get('path') or '')
+        for f in [x for x in mark.get('files') or [] if is_sfx(x)]: unpack_sfx(nsp_dir, f, docs, home, bundle, f.get('dir') or mark.get('path') or '')
         rest = dict(mark, files=[x for x in mark.get('files') or [] if not is_sfx(x)])
         st = stream(nsp_dir, rest, bundle) if rest['files'] else None
         if st is None and rest['files']: download(nsp_dir, rest)

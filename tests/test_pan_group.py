@@ -238,7 +238,7 @@ try:
     v = pan.Vfs(C); v.add('[DLC]炎.nsp', 'a', 10); v.add('[DLC]雷.nsp', 'b', 10)
     v._disk_put('[DLC]炎.nsp', 0, b'A' * 10); v._disk_put('[DLC]雷.nsp', 0, b'B' * 10)
     got = v._disk_get('[DLC]炎.nsp', v.files['[DLC]炎.nsp'], 0); v.close()
-    check('cache: [DLC]炎.nsp and [DLC]雷.nsp do not share a cache file', got == b'A' * 10 and len(os.listdir(C)) == 2, (got, os.listdir(C)))
+    check('cache: [DLC]炎.nsp and [DLC]雷.nsp do not share a cache file', got == b'A' * 10 and len([f for f in os.listdir(C) if f.endswith('.bin')]) == 2, (got, os.listdir(C)))
 finally: shutil.rmtree(C, ignore_errors=True)
 print(f'{len(fails)} failed: {fails}' if fails else 'all passed')
 sys.exit(1 if fails else 0)

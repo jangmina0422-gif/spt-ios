@@ -58,7 +58,7 @@ def _run(job):
     pre = pan.before_build(job['nsp_dir'], bundle, job.get('keys'))   # MinaTool 云盘: the 网盘 entry (refresh the list, no build), or a game still in the cloud (download it first)
     if pre and pre[0] == 'home': return pre[1]
     pack.SEPARATE = None
-    args = []
+    args = []; rc = None
     try:   # 占位一定要放回来、云盘读取一定要停（准备时出错也一样），不然这个游戏会从列表里消失
         ipa.setup(rt, dylibs, kit=os.path.join(bundle, 'hostkit'), nxcc=os.path.join(fw, 'nxcc.dylib'))
         _space(job['nsp_dir'])
@@ -67,7 +67,7 @@ def _run(job):
         rc = ipa.build(job['nsp_dir'], job['keys'], job['out'], job.get('lang') or None, args, bool(job.get('lang_fallback'))) or 0
     except SystemExit as e: rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     finally:
-        if pre: pan.after_build(job['nsp_dir'], pre[1], pre[2])
+        if pre: pan.after_build(job['nsp_dir'], pre[1], pre[2], ok=rc == 0)   # 没成功：边读边转的缓存留着，下次接着用
     if rc == 0 and '--survey-only' in args:
         print('只扫描（实验功能）：没有打包 IPA，扫描报告在游戏文件夹的 <游戏ID>_survey/survey.md', flush=True)
         return rc

@@ -6,7 +6,7 @@
 #   - 登录：在「网盘」文件夹里把 登录码.txt 改名成 App 云盘页「网页登录码」显示的码（例如 ABCD-2345.txt），
 #     或者放一个 网盘账号.txt（两行：账号=…  密码=…）。登录状态由 iOS 保存（和浏览器的 cookie 一样），过期了再给一次
 # 网络：iPhone 上的 Python 没有 ssl 模块，HTTPS 走系统的 NSURLConnection（ctypes 调 Objective-C）；别的平台（测试）走 urllib
-import hashlib, json, os, re, shutil, sys, time
+import hashlib, json, os, re, shutil, sys, time, zlib
 
 BASE = os.environ.get('NXIOS_PAN_BASE', 'https://api-r905qr.mina.center')
 HOME = '网盘'                    # 转换器文件夹里的入口文件夹
@@ -647,7 +647,7 @@ def restore_asides(docs):
     for name in os.listdir(docs):
         d = os.path.join(docs, name); a = os.path.join(d, '.' + MARK + '.aside')
         if not os.path.isfile(a): continue
-        _drop_shells(d)
+        _drop_shells(d, keep_cache=True)   # 已经从云盘读到的留着：再转换这个游戏不用重读
         m = os.path.join(d, MARK)
         try:
             if os.path.exists(m): os.remove(a)
@@ -856,25 +856,36 @@ def _get(d, f, i, n):
 
 # ---------------------------------------------------------------- 转换器的入口
 # ---------------------------------------------------------------- 边读边转（不下载）
+def _dur(sec):   # 「约 N 分钟」「约 N 小时 M 分钟」
+    m = round(sec / 60)
+    if m < 1: return f'{round(sec)} 秒'
+    return f'{m} 分钟' if m < 60 else f'{m // 60} 小时' + (f' {m % 60} 分钟' if m % 60 else '')
+
+
 SHELLS = '.网盘-空壳.json'   # 这次放的空壳文件（转换完、出错、或下次开始时删掉：空壳里全是 0，不能当成下载好的文件）
-CACHE_DIR = '.网盘-缓存'      # 边读边转时的本机缓存（每块从云盘取到后写在这，再读同一段就读本机；转换完、出错、下次开始时删掉）
+CACHE_DIR = '.网盘-缓存'      # 边读边转时的本机缓存（每块从云盘取到后写在这，再读同一段就读本机）：转换成功后删掉；没成功就留着，下次转换这个游戏接着用
+CACHE_DAYS = 3               # 别的游戏留下的缓存，这么多天没用过就删掉（不转了的游戏别一直占着空间）
 
 
 class Vfs:
     """给 nxvfs.dylib（nxvfs/nxvfs.c）读云盘文件：只在本机 127.0.0.1 上听，协议和安卓版（mina2 Cloud.Vfs）一样。
     请求一行 "<相对路径>\t<偏移>\t<长度>\n"，回答 8 字节小端 int64 n（>= 0 后跟 n 字节；< 0 是 -errno）。
-    按 4 MB 的块从云盘取（HTTP Range），顺着往后预读 6 块（6 条连接同时下），最近用过的 48 块留在内存里"""
+    按 4 MB 的块从云盘取（HTTP Range），顺着往后预读 6 块（6 条连接同时下），最近用过的 48 块留在内存里。
+    取到的块写进本机缓存文件（cache_dir），旁边的 .map 记着哪些块在、每块的 CRC32：转换没成功时缓存留着，下次转换同一个文件接着用，不用从头再读。
+    iOS 暂停转换器（锁屏、切到别的 App）会收回它的 socket：监听坏了、或者两次 accept 之间隔了很久，就在同一个端口重新监听（拿不回来就换端口，告诉 nxvfs）"""
     B, KEEP, AHEAD, MAXREQ = 4 << 20, 40, 12, 16 << 20
+    PAUSE = 20.0   # 监听每 2 秒醒一次：两次之间隔了这么久，就是转换器被 iOS 暂停过
 
     def __init__(self, cache_dir=None):
         import collections, concurrent.futures, socket, threading
         self.files = {}; self.vsize = {}; self.cache = collections.OrderedDict(); self.inflight = {}
         self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.urls = {}; self.got = {}; self.bar = Bar('云盘读取')
         self.cache_dir = cache_dir; self.disk = {}; self.cfd = {}; self.dlock = threading.Lock()   # 每块取到后写进本机缓存文件，再读同一段就读磁盘，不再重复从云盘取
+        self.crc = {}; self.mfd = {}; self.kept = 0; self.seen = set()   # 每块的 CRC32（.map 里记的）；上次转换留下、这次接着用的字节数；这次读到过的块
         if cache_dir: os.makedirs(cache_dir, exist_ok=True)
         self.pool = concurrent.futures.ThreadPoolExecutor(self.AHEAD, thread_name_prefix='vfs-ahead')
-        self.ss = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.ss.bind(('127.0.0.1', 0)); self.ss.listen(64)
+        self.paused = 0.0; self.on_port = None   # 被 iOS 暂停的总秒数；换了端口时告诉 nxvfs（stream 设）
+        self.ss = self._listen(0)
         self.port = self.ss.getsockname()[1]
         threading.Thread(target=self._accept, name='vfs-accept', daemon=True).start()
 
@@ -882,13 +893,38 @@ class Vfs:
         self.files[rel] = (f'{BASE}/cloud/api/files/{fid}/download', size)
         if self.cache_dir:
             self.disk[rel] = bytearray((size + self.B - 1) // self.B)   # 每块一个标志：这块是不是已经在本机缓存文件里
+            self.crc[rel] = {}
+            self._load_map(rel)
+
+    def _cache_path(self, rel):   # 名字里的中文都变成 _ 以后，[DLC]炎.nsp 和 [DLC]雷.nsp 会是同一个文件：加上原名的哈希
+        return os.path.join(self.cache_dir, re.sub(r'[^A-Za-z0-9._-]', '_', rel)[-80:] + '-' + hashlib.sha1(rel.encode('utf-8')).hexdigest()[:12] + '.bin')
+
+    def _map_head(self, rel):   # .map 的第一行：这是哪个网盘文件（文件 id 在下载地址里）、多大、块多大；对不上（重新上传过）就不用旧缓存
+        api, size = self.files[rel]
+        return json.dumps({'url': api, 'size': size, 'block': self.B}, ensure_ascii=False) + '\n'
+
+    def _load_map(self, rel):
+        """上次转换留下的缓存：.map 记着哪些块已经在缓存文件里、各自的 CRC32（读的时候核对，对不上就重新从云盘取）"""
+        p = self._cache_path(rel); m = p + '.map'
+        try:
+            with open(m, encoding='utf-8') as f: lines = f.read().split('\n')
+        except (OSError, UnicodeDecodeError): lines = []
+        if not lines or lines[0] + '\n' != self._map_head(rel):
+            for x in (p, m):
+                try: os.remove(x)
+                except OSError: pass
+            return
+        flags, crc, size = self.disk[rel], self.crc[rel], self.files[rel][1]
+        for ln in lines[1:-1]:   # 只认写完了（带换行）的行：最后一段要么是空的，要么是上次只写了一半
+            try: i, c = (int(x) for x in ln.split())
+            except ValueError: continue
+            if 0 <= i < len(flags) and not flags[i]: flags[i] = 1; crc[i] = c; self.kept += min(self.B, size - i * self.B)
 
     def _cache_fd(self, rel):
         with self.dlock:
             fd = self.cfd.get(rel)
             if fd is None:
-                p = os.path.join(self.cache_dir, re.sub(r'[^A-Za-z0-9._-]', '_', rel)[-80:] + '-' + hashlib.sha1(rel.encode('utf-8')).hexdigest()[:12] + '.bin')   # 名字里的中文都变成 _ 以后，[DLC]炎.nsp 和 [DLC]雷.nsp 会是同一个文件：加上原名的哈希
-                fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600); self.cfd[rel] = fd
+                fd = os.open(self._cache_path(rel), os.O_RDWR | os.O_CREAT, 0o600); self.cfd[rel] = fd
             return fd
 
     def _disk_get(self, rel, src, i):   # 这块在本机缓存文件里就读出来，否则 None
@@ -896,14 +932,32 @@ class Vfs:
         n = min(self.B, src[1] - i * self.B)
         try:
             b = os.pread(self._cache_fd(rel), n, i * self.B)
-            return b if len(b) == n else None
-        except OSError: return None
+            if len(b) == n and (i not in self.crc[rel] or zlib.crc32(b) == self.crc[rel][i]): return b
+        except OSError: pass
+        self.disk[rel][i] = 0; return None   # 缓存坏了（上次写到一半）：重新从云盘取
 
     def _disk_put(self, rel, i, body):
         if not self.cache_dir: return
         try:
-            os.pwrite(self._cache_fd(rel), body, i * self.B); self.disk[rel][i] = 1
+            os.pwrite(self._cache_fd(rel), body, i * self.B)
+            c = zlib.crc32(body)
+            with self.dlock:
+                fd = self.mfd.get(rel)
+                if fd is None:
+                    m = self._cache_path(rel) + '.map'
+                    fd = os.open(m, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600); self.mfd[rel] = fd
+                    if os.fstat(fd).st_size == 0: os.write(fd, self._map_head(rel).encode('utf-8'))
+                os.write(fd, f'{i} {c}\n'.encode())   # 块先写进缓存文件，再记进 .map
+            self.crc[rel][i] = c; self.disk[rel][i] = 1
         except OSError: pass
+
+    def cached_bytes(self):   # 本机缓存里有多少（这次取的加上次留下的）
+        return sum(min(self.B, self.files[r][1] - i * self.B) for r, fl in self.disk.items() for i, x in enumerate(fl) if x)
+
+    def _count(self, rel, i, n):   # 进度：这次转换读到的块，从云盘取的和缓存里现成的都算
+        with self.lock:
+            if (rel, i) in self.seen: return
+            self.seen.add((rel, i)); self.got[rel] = self.got.get(rel, 0) + n
 
     def progress(self, force=False):   # 只算转换程序真的在读的文件（例如更新包已经解压过、这次不读，就不算进去）
         if self.closed: return   # 转换已经结束：还在路上的预读不再画进度
@@ -929,17 +983,50 @@ class Vfs:
         self.pool.shutdown(wait=False, cancel_futures=True)
         with self.lock: self.cache.clear()
         with self.dlock:
-            for fd in self.cfd.values():
+            for fd in list(self.cfd.values()) + list(self.mfd.values()):
                 try: os.close(fd)
                 except OSError: pass
-            self.cfd.clear()
+            self.cfd.clear(); self.mfd.clear()
+
+    @staticmethod
+    def _listen(port):
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(('127.0.0.1', port)); s.listen(64); s.settimeout(2.0)
+        return s
+
+    def _relisten(self):
+        """重新监听：iOS 暂停转换器时收回了它的 socket（回到前台后 accept 出错，nxvfs 的连接也断了）。先试同一个端口，拿不回来就换一个告诉 nxvfs"""
+        try: self.ss.close()
+        except OSError: pass
+        for _ in range(25):
+            if self.closed: return
+            try: self.ss = self._listen(self.port); return
+            except OSError: time.sleep(0.2)
+        self.ss = self._listen(0); self.port = self.ss.getsockname()[1]
+        if self.on_port: self.on_port(self.port)
 
     def _accept(self):
         import threading
+        tick = time.time()
         while not self.closed:
+            c, broken = None, False
             try: c, _ = self.ss.accept()
-            except OSError: return
-            threading.Thread(target=self._serve, args=(c,), name='vfs-conn', daemon=True).start()
+            except TimeoutError: pass
+            except OSError: broken = True
+            now = time.time(); gap, tick = now - tick, now
+            if self.closed: break
+            if gap > self.PAUSE:
+                self.paused += gap
+                say(f'nxios: 转换器被 iOS 暂停了约 {_dur(gap)}（锁屏、按了电源键或切到了别的 App），回到前台后重新接上网盘读取')
+            if broken or gap > self.PAUSE:
+                try: self._relisten()
+                except OSError as e: say(f'nxios: 网盘读取没能重新监听：{e}'); time.sleep(1.0)
+                if broken: time.sleep(0.2)
+            if c:
+                c.settimeout(None)
+                threading.Thread(target=self._serve, args=(c,), name='vfs-conn', daemon=True).start()
 
     def _serve(self, c):
         import socket, struct
@@ -986,6 +1073,7 @@ class Vfs:
                 with self.lock:
                     self.cache[key] = b
                     while len(self.cache) > self.KEEP: self.cache.popitem(last=False)
+                if demand: self._count(rel, i, len(b)); self.progress()
         if demand:
             for j in range(i + 1, i + 1 + self.AHEAD):
                 if j * self.B < src[1]: self._ahead(rel, src, j)
@@ -1013,7 +1101,7 @@ class Vfs:
         key = (rel, i)
         try:
             api_url, size = src; frm = i * self.B; n = min(self.B, size - frm); url = None
-            for attempt in range(6):
+            for attempt in range(12):   # 网络断了（转换器刚从暂停回来、Wi-Fi 还没连上）多等一会儿：间隔 0.5、1、2、4、8 秒，以后每 15 秒，一共两分钟左右
                 if self.closed: raise PanError('已停止')
                 try:
                     url = self._url(rel, api_url, stale=url if attempt else None)
@@ -1026,13 +1114,14 @@ class Vfs:
                     if len(body) != n: raise PanError(f'这一块没读完（{len(body)} / {n}）')
                     break
                 except PanError as e:
-                    if '登录' in str(e) or attempt == 5: raise
-                    time.sleep(0.5 * 2 ** attempt)
+                    if '登录' in str(e) or '找不到' in str(e) or attempt == 11: raise
+                    time.sleep(min(0.5 * 2 ** attempt, 15.0))
             if self.closed: raise PanError('已停止')   # 转换结束后才到的预读：不写缓存（缓存文件夹已经删了）、不画进度
             self._disk_put(rel, i, body)   # 写进本机缓存文件：再读到这块就不从云盘取了
             with self.lock:
-                self.cache[key] = body; self.fetched += n; self.got[rel] = self.got.get(rel, 0) + n
+                self.cache[key] = body; self.fetched += n
                 while len(self.cache) > self.KEEP: self.cache.popitem(last=False)
+            self._count(rel, i, n)
             self.progress()
             fut.set_result(body)
         except BaseException as e:
@@ -1052,11 +1141,13 @@ def _nxvfs(bundle):
         _lib.nxvfs_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]; _lib.nxvfs_start.restype = ctypes.c_int
         _lib.nxvfs_stop.argtypes = []; _lib.nxvfs_stop.restype = None
         _lib.nxvfs_stat.argtypes = [ctypes.c_int]; _lib.nxvfs_stat.restype = ctypes.c_long
+        try: _lib.nxvfs_port.argtypes = [ctypes.c_int]; _lib.nxvfs_port.restype = None
+        except AttributeError: pass   # 旧的 nxvfs.dylib：没有换端口
     return _lib
 
 
-def _drop_shells(nsp_dir):
-    shutil.rmtree(os.path.join(nsp_dir, CACHE_DIR), ignore_errors=True)   # 本机缓存
+def _drop_shells(nsp_dir, keep_cache=False):
+    if not keep_cache: shutil.rmtree(os.path.join(nsp_dir, CACHE_DIR), ignore_errors=True)   # 本机缓存（keep_cache：没转换成功，留给下次接着用）
     p = os.path.join(nsp_dir, SHELLS)
     try: names = json.load(open(p, encoding='utf-8'))
     except (OSError, ValueError): return
@@ -1262,6 +1353,7 @@ def stream(nsp_dir, mark, bundle):
             with open(os.path.join(nsp_dir, SHELLS), 'w', encoding='utf-8') as o: json.dump(names, o, ensure_ascii=False)
         slots = lib.nxvfs_start(bundle.encode(), nsp_dir.encode(), vfs.port)
         if slots <= 0: raise PanError('没能接管文件读取')
+        if hasattr(lib, 'nxvfs_port'): vfs.on_port = lambda port: lib.nxvfs_port(port)
         f0 = todo[0]; k = min(f0['size'], 65536)   # 自检：从空壳读一段，和直接从云盘取的比一比（对不上就别转换，免得读到一堆 0）
         if k:
             with open(os.path.join(nsp_dir, names[0]), 'rb') as o: o.seek(f0['size'] - k); got = o.read(k)
@@ -1275,6 +1367,7 @@ def stream(nsp_dir, mark, bundle):
         if pads: say(f'  {len(pads)} 个文件末尾少了一点：缺的只是解包用不到的部分（最后的证书 .cert 等），按补齐了算，不再跳过（{"、".join([f["name"] for f in todo if f["id"] in pads][:3])}{" 等" if len(pads) > 3 else ""}）')
         say(f'边读边转：{len(todo)} 个文件（{sum(f["size"] for f in todo) / 2**30:.2f} GB）不下载，转换时直接从云盘读'
             f'（接管了 {lib.nxvfs_stat(0)} 个程序的 {slots} 处文件读取）')
+        if vfs.kept: say(f'边读边转：上次转换已经从云盘读到 {vfs.kept / 2**30:.2f} GB，留在本机，这部分不用再读')
         return Stream(vfs, lib)
     except Exception as e:
         try: lib.nxvfs_stop()
@@ -1398,7 +1491,9 @@ def before_build(nsp_dir, bundle=None, keys=None):
     except OSError as e: say(f'nxios: 没能恢复上次没收尾的游戏: {e}')
     try: mark_local(docs)
     except OSError as e: say(f'nxios: 没能列出本机的 .nup 游戏: {e}')
-    _drop_shells(nsp_dir)   # 上次没清掉的空壳
+    _drop_shells(nsp_dir, keep_cache=True)   # 上次没清掉的空壳（缓存留着接着用）
+    try: _prune_caches(docs, nsp_dir)
+    except OSError: pass
     mark_p = os.path.join(nsp_dir, MARK)
     mark = _read_mark(mark_p)
     if not mark: return None
@@ -1424,14 +1519,29 @@ def before_build(nsp_dir, bundle=None, keys=None):
     return 'game', aside, st, kind
 
 
-def after_build(nsp_dir, aside, st=None):
+def _prune_caches(docs, here):
+    """别的游戏文件夹里留下的边读边转缓存（那次没转换成功），CACHE_DAYS 天没用过就删掉"""
+    now = time.time()
+    for name in os.listdir(docs):
+        c = os.path.join(docs, name, CACHE_DIR)
+        if os.path.normpath(os.path.join(docs, name)) == os.path.normpath(here) or not os.path.isdir(c): continue
+        try: last = max([os.path.getmtime(os.path.join(c, f)) for f in os.listdir(c)] or [os.path.getmtime(c)])
+        except OSError: continue
+        if now - last > CACHE_DAYS * 86400: shutil.rmtree(c, ignore_errors=True)
+
+
+def after_build(nsp_dir, aside, st=None, ok=True):
     if st:
         st.lib.nxvfs_stop(); st.vfs.close()
         say(f'边读边转：从云盘读了 {st.vfs.fetched / 2**30:.2f} GB（转换程序读了 {st.lib.nxvfs_stat(2)} 次）')
+        kept = st.vfs.cached_bytes() if not ok and st.vfs.cache_dir else 0
+        if kept: say(f'边读边转：已经从云盘读到的 {kept / 2**30:.2f} GB 留在本机，下次转换这个游戏接着用、不用重读（转换成功后自动删掉）')
+        if not ok and st.vfs.paused >= Vfs.PAUSE:
+            say(f'[RED] 转换器被 iOS 暂停了约 {_dur(st.vfs.paused)}（锁屏、按了电源键或切到了别的 App）：回来以后从网盘读文件可能断了')
     try:
         from nxios import nupmap; nupmap.SHELLS.clear()
     except ImportError: pass
-    _drop_shells(nsp_dir)
+    _drop_shells(nsp_dir, keep_cache=not ok)
     try: os.replace(aside, os.path.join(nsp_dir, MARK))
     except OSError: pass
 

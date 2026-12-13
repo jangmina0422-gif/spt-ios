@@ -45,7 +45,7 @@ struct nlist_64 { union { uint32_t n_strx; } n_un; uint8_t n_type; uint8_t n_sec
 
 typedef struct { char *rel; dev_t dev; ino_t ino; off_t size; } vf_t;   // 不释放：别的线程可能还拿着指针（一次转换几千次打开，无所谓）
 
-static char g_dir[PATH_MAX]; static size_t g_dirlen; static int g_port; static atomic_int g_on;
+static char g_dir[PATH_MAX]; static size_t g_dirlen; static atomic_int g_port; static atomic_int g_on;
 static char g_app[PATH_MAX]; static size_t g_applen;
 static _Atomic(vf_t *) g_fd[MAXFD];
 static __thread int t_sock = -1;
@@ -122,7 +122,7 @@ static int conn(void) {
     int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return -1;
     r_fcntl(s, F_SETFD, FD_CLOEXEC);
     int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-    struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)g_port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct sockaddr_in a = {0}; a.sin_len = sizeof a; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)atomic_load(&g_port)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(s, (struct sockaddr *)&a, sizeof a)) { r_close(s); return -1; }
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     return t_sock = s;
@@ -136,10 +136,13 @@ static ssize_t vread(vf_t *v, void *buf, size_t n, off_t off) {
     if (n > MAXREQ) n = MAXREQ;
     char req[PATH_MAX + 64]; int rl = snprintf(req, sizeof req, "%s\t%lld\t%zu\n", v->rel, (long long)off, n);
     if (rl <= 0 || rl >= (int)sizeof req) { errno = ENAMETOOLONG; return -1; }
-    for (int attempt = 0; attempt < 3; attempt++) {
-        int s = conn(); if (s < 0) { usleep(200000); continue; }
+    // 连不上、连接断了：重连再问（读是幂等的）。iOS 把转换器暂停（锁屏、切到别的 App）时会收回它的 socket，回到前台后这边的连接和
+    // 读取服务的监听都作废了：服务那边重新开监听（同一个端口，换了端口会用 nxvfs_port 告诉这里），这里最多等 90 秒，不再试 3 次就报 EIO
+    for (int attempt = 0, waits = 0; attempt < 1000 && waits < 450; attempt++) {
+        if (!atomic_load(&g_on)) break;
+        int s = conn(); if (s < 0) { waits++; usleep(200000); continue; }
         int64_t got;
-        if (sendall(s, req, (size_t)rl) || recvall(s, &got, sizeof got)) { drop(); continue; }
+        if (sendall(s, req, (size_t)rl) || recvall(s, &got, sizeof got)) { drop(); if (attempt) { waits++; usleep(200000); } continue; }
         if (got < 0) { errno = (int)-got; return -1; }
         if ((size_t)got > n || recvall(s, buf, (size_t)got)) { drop(); continue; }
         atomic_fetch_add(&g_reads, 1); atomic_fetch_add(&g_bytes, got);
@@ -318,7 +321,7 @@ __attribute__((visibility("default"))) int nxvfs_start(const char *app_dir, cons
     g_applen = strlen(g_app);
     if (!realpath(dir, g_dir)) snprintf(g_dir, sizeof g_dir, "%s", dir);
     g_dirlen = strlen(g_dir); while (g_dirlen > 1 && g_dir[g_dirlen - 1] == '/') g_dir[--g_dirlen] = 0;
-    g_port = port;
+    atomic_store(&g_port, port);
     pthread_once(&g_once, install);
     for (uint32_t i = 0; i < _dyld_image_count(); i++) rebind_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));   // 后来又加载的
     atomic_store(&g_on, port > 0 && g_dirlen > 1);
@@ -330,6 +333,9 @@ __attribute__((visibility("default"))) void nxvfs_stop(void) {
     atomic_store(&g_on, 0);
     for (int i = 0; i < MAXFD; i++) atomic_store(&g_fd[i], NULL);
 }
+
+// 云盘读取服务换了端口（iOS 收回了它的监听、原来的端口一时拿不回来）
+__attribute__((visibility("default"))) void nxvfs_port(int port) { if (port > 0) atomic_store(&g_port, port); }
 
 __attribute__((visibility("default"))) long nxvfs_stat(int what) {
     switch (what) { case 0: return atomic_load(&g_hooked_images); case 1: return atomic_load(&g_hooked_slots); case 2: return atomic_load(&g_reads); default: return atomic_load(&g_bytes); }

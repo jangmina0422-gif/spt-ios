@@ -7,8 +7,12 @@ BASE = '缺游戏本体'
 
 # (日志里找的, 短原因, 详细说明)：详细说明里的 {0} {1} 是匹配到的内容
 UNREAD = (r'游戏文件读不出来，找不到本体：(.*)', '游戏文件读不出来', '{0}。读不出来的文件要换一份好的：重新上传或重新下载它；有 NSP 版的本体也可以换成 NSP')
+PAUSED = (r'转换器被 iOS 暂停了约 (.+?)（', '转换中途被 iOS 暂停了',
+          '转换器在后台被暂停了约 {0}（锁屏、按了电源键或切到了别的 App），回来以后从网盘读文件断了。再点一次转换：已经从网盘读到的部分留在本机，不用重读；转换时请一直留在转换器里（它会让屏幕不自动锁），别按电源键')
+IO = r'Input/output error|\[Errno 5\]|从云盘读取失败|网盘读取出错|连不上网盘'   # 暂停以后读文件真的出了错，才算是暂停害的
 RULES = [
     UNREAD,
+    PAUSED,
     (r'没有「本体」|no base game NSP found', BASE,
      '这个文件夹里只有更新或 DLC，没有游戏本体（上面列出了每个文件是什么）。把本体放进同一个文件夹；网盘里的游戏放进同一个网盘文件夹，再点一次「网盘」刷新'),
     (r'no NSP for update (\S+) \(the game profile needs these versions: ([^)]*)\)', '缺某个版本的更新',
@@ -50,7 +54,7 @@ def _lines(text):
     return out
 
 
-STRONG = 8   # 前 8 条说得很具体，在整段日志里找也不会认错；后面的只在红字里找（「网盘」「压缩包」这些字普通的行里也有）
+STRONG = 9   # 前 9 条说得很具体，在整段日志里找也不会认错；后面的只在红字里找（「网盘」「压缩包」这些字普通的行里也有）
 
 
 def _match(lines, rules=RULES):
@@ -66,8 +70,11 @@ def explain(text, rc):
     lines = _lines(text)
     red = [ln for ln in lines if ln.startswith('[RED]') or 'Error' in ln and ln.split(':')[0].endswith('Error')]
     tb = [ln for ln in lines if re.match(r'(Traceback|\w+(Error|Exception)\b.*:)', ln)]
+    if not any(re.search(IO, ln) for ln in lines):   # 暂停过，但没有读文件出错：失败是别的原因，暂停那行不算
+        red = [ln for ln in red if not re.search(PAUSED[0], ln)]; rules = [r for r in RULES if r is not PAUSED]
+    else: rules = RULES
     last = red[-1] if red else ''
-    got = (_match([last]) if last else None) or _match(red) or _match(lines, RULES[:STRONG])
+    got = (_match([last], rules) if last else None) or _match(red, rules) or _match(lines, [r for r in RULES[:STRONG] if r in rules])
     if got and got[0] == BASE: got = _match(red, [UNREAD]) or got   # 引擎最后说 no base game，但本体其实在，只是读不出来
     if not got and (rc == 99 or tb):
         got = ('转换器自己出错了', f'程序出错（{(tb or red or ["?"])[-1]}），不是你的游戏文件的问题：把这份日志发给我')

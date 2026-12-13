@@ -107,6 +107,8 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
     os.environ['DMSH_PCH'] = '0'   # dmsh_pch.py: no precompiled Metal header (the "compile" keeps source; nothing to precompile)
     os.environ['DMSH_PROCS'] = '0'   # dmsh_build.py: finish shaders in threads of its own process (its forked workers and their store pipes need processes)
     os.environ.setdefault('J', str(min(max(os.cpu_count() or 6, 4), 12)))   # 着色器翻译的线程数：按 iPad 的核数（引擎默认写死 8）
+    if mb := _split_mem_mb(): os.environ.setdefault('DM_SPLIT_MEM_MB', str(mb))   # 拆着色器时大文件同时读进内存的上限（nxios.splitmem）
+    from . import splitmem; proc.SCRIPT_HOOKS['shader_split.py'] = splitmem.install   # 拆着色器：大 Unity 包映射着读，大文件轮流读（不改 shader_split.py：它算在着色器链版本号里）
     _fast_threads()   # 工作线程提到「用户发起」优先级，别被 iOS 丢到省电小核上（着色器翻译慢的主因）
     os.environ['DM_ALLOW_OTHER_METAL'] = '1'   # own_compilers.py --check-metal: the "compiler" keeps MSL source (nxios.tools xcrun)
     os.environ.setdefault('TMPDIR', str(RT / 'tmp')); (RT / 'tmp').mkdir(exist_ok=True)
@@ -116,6 +118,18 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
         class _NoSymbols:
             def __getattr__(self, n): raise AttributeError(n)
         ctypes.CDLL = lambda name, *a, **k: _NoSymbols() if name is None else real(name, *a, **k)
+
+
+def _split_mem_mb():
+    """拆着色器（shader split）时，大文件同时读进内存的总量上限（MB）：这台 iPad 现在还能用的内存的 1/3，256~1536 之间。引擎的「进程池」在这里是线程，
+    共用转换器的一份内存；超过 iOS 给 App 的上限，系统直接杀掉转换器，日志里一个字也不留（太鼓达人 咚咚雷音祭在 4 GB 的 iPad Air 4 上）"""
+    if sys.platform != 'ios': return 0
+    try:
+        import ctypes
+        f = ctypes.CDLL(None).os_proc_available_memory; f.restype, f.argtypes = ctypes.c_size_t, []
+        avail = f()
+    except (OSError, AttributeError): avail = 0
+    return max(256, min(1536, (avail // 3) >> 20)) if avail else 512
 
 
 STEP_NAMES = {   # 引擎的步骤名 → 中文（没列的就原样显示）

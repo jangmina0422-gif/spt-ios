@@ -195,4 +195,151 @@ edit('dm/gfx/tools/unityfs.py', '''    return le, doff, tlist, objs
      '''    return le, doff, tlist, objs, uver
 ''')
 
+# spt-ios: Unity bundles in the shader split without the memory. bundle_files decoded every block of a bundle into one buffer and copied every node out of it,
+# about three times the bundle: Data/data.unity3d of Taiko no Tatsujin Rhythm Festival (gigabytes) ended the converter on a 4 GB iPad Air 4 at the end of the split,
+# with no error in the log. Now it yields one node at a time, by default only the serialized files the split reads (not the .resS / .resource textures, audio and video,
+# whose blocks are not even decoded), a large LZMA block decoded as a stream stopped at the last one, and it reads an mmap of the file as it reads bytes (the iPad
+# converter maps a large bundle: pyios/nxios/splitmem.py). shader_split.py is left as it is (one of the shader chain version's files, dmsh_chain.py FILES)
+edit('dm/gfx/tools/unityfs.py', '''def _bundle_header(d):
+    fmt = struct.unpack_from('>I', d, 8)[0]
+''',
+     '''def _bundle_header(d):
+    d = bytes(d[:1024])   # the header is small; d may be a whole bundle or an mmap of one (no index())
+    fmt = struct.unpack_from('>I', d, 8)[0]
+''')
+edit('dm/gfx/tools/unityfs.py', '''def bundle_files(d):
+    """UnityFS bundle → [(path, bytes)]"""
+    if d[:8] != UNITYFS: raise ValueError('not UnityFS')
+    _, _, csz, usz, flags, p = _bundle_header(d)
+    if flags & 0x80: info_raw = d[len(d) - csz:]
+    else: info_raw = d[p:p + csz]; p += csz
+    info = _decomp(info_raw, usz, flags & 0x3f)
+    q = 16; nb = struct.unpack_from('>i', info, q)[0]; q += 4
+    blocks = []
+    for _ in range(nb):
+        u, c, f = struct.unpack_from('>IIH', info, q); q += 10; blocks.append((u, c, f))
+    nn = struct.unpack_from('>i', info, q)[0]; q += 4
+    nodes = []
+    for _ in range(nn):
+        off, sz, f = struct.unpack_from('>qqI', info, q); q += 20
+        name, q = _cstr(info, q); nodes.append((off, sz, name))
+    if flags & 0x200: p = (p + 15) & ~15   # BlockInfoNeedPaddingAtStart
+    out = bytearray()
+    for u, c, f in blocks:
+        out += _decomp(d[p:p + c], u, f & 0x3f); p += c
+    return [(name, bytes(out[off:off + sz])) for off, sz, name in nodes]
+
+''',
+     '''class _Blocks:
+    """The data blocks of a bundle, read by uncompressed range: a block is decompressed only when a range needs it, the last one is kept for the next range,
+    and a large LZMA block (one stream for the whole bundle) is decoded as a stream from its start and stopped at the range's end, so the gigabytes of
+    texture, audio and video in .resS / .resource nodes after the serialized files are never decoded"""
+    BIG = 64 << 20
+
+    def __init__(s, d, p, blocks):
+        s.d, s.at, s.starts, s.kept, s.lz = d, [], [], (None, None), None
+        u0 = 0
+        for u, c, f in blocks:
+            s.starts.append(u0); s.at.append((u0, u, p, c, f & 0x3f)); u0 += u; p += c
+        s.end = u0
+
+    def _lzma_range(s, i, a, b):   # bytes a..b of LZMA block i, decoded as a stream (restarted when a range goes back)
+        u0, u, cp, c, k = s.at[i]
+        if s.lz is None or s.lz[0] != i or s.lz[3] > a:
+            props = s.d[cp]; dict_size = struct.unpack_from('<I', bytes(s.d[cp + 1:cp + 5]))[0]
+            lc, lp, pb = props % 9, (props // 9) % 5, props // 45
+            dec = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{'id': lzma.FILTER_LZMA1, 'dict_size': dict_size, 'lc': lc, 'lp': lp, 'pb': pb}])
+            s.lz = [i, dec, cp + 5, 0]   # block, decoder, next compressed byte, uncompressed position
+        _, dec, q, pos = s.lz; end = s.at[i][2] + c; out = []
+        while pos < b:
+            if dec.eof: break
+            feed = b''
+            if dec.needs_input:
+                if q >= end: break
+                feed = s.d[q:min(q + (1 << 20), end)]; q += len(feed)
+            got = dec.decompress(feed, max_length=min(b - pos, 4 << 20))
+            if pos + len(got) > a: out.append(got[max(a - pos, 0):])
+            pos += len(got)
+        s.lz[2:] = [q, pos]
+        r = b''.join(out)
+        if len(r) != b - a: raise ValueError('UnityFS: truncated LZMA block')
+        return r
+
+    def _piece(s, i, lo, hi):   # bytes lo..hi of block i (a memoryview into a kept block, or bytes)
+        u0, u, cp, c, k = s.at[i]
+        if k == 0: return s.d[cp + lo:cp + hi]
+        if k == 1 and u > s.BIG: return s._lzma_range(i, lo, hi)
+        if s.kept[0] != i: s.kept = (i, None); s.kept = (i, _decomp(bytes(s.d[cp:cp + c]), u, k))
+        return memoryview(s.kept[1])[lo:hi]
+
+    def read(s, a, n):
+        """uncompressed bytes a..a+n → bytes: a range inside one block is copied once; across blocks it is built in one buffer"""
+        import bisect
+        if a < 0 or n < 0 or a + n > s.end: raise ValueError('UnityFS: a node past the data blocks')
+        if n == 0: return b''
+        i = bisect.bisect_right(s.starts, a) - 1
+        if a + n <= s.starts[i] + s.at[i][1]:
+            piece = s._piece(i, a - s.starts[i], a + n - s.starts[i])
+            return piece if isinstance(piece, bytes) else bytes(piece)
+        out, pos = bytearray(n), a
+        while pos < a + n:
+            i = bisect.bisect_right(s.starts, pos) - 1
+            u0 = s.starts[i]
+            piece = s._piece(i, pos - u0, min(s.at[i][1], a + n - u0))
+            out[pos - a:pos - a + len(piece)] = piece; pos += len(piece); piece = None
+        return bytes(out)
+
+def _serialized_head(h, size):
+    """is_serialized on a node's first 48 bytes and its size"""
+    if size < 48 or len(h) < 48: return False
+    ver = struct.unpack_from('>I', h, 8)[0]
+    if not 17 <= ver <= 22 or h[16] not in (0, 1): return False
+    if ver >= 22: msz, fsz, doff = struct.unpack_from('>Iqq', h, 20)
+    else: msz, fsz, _, doff = struct.unpack_from('>IIII', h, 0)
+    return fsz == size and 0 < msz < fsz and doff <= fsz
+
+def bundle_files(d, serialized_only=True):
+    """UnityFS bundle → yields (path, bytes) for its file nodes, in node order: with serialized_only (the split reads nothing else), only the serialized files
+    (is_serialized); the others (.resS / .resource: textures, audio, video) are neither copied nor decoded. d may be an mmap of the file: only the blocks the nodes need are read.
+    A node is built in one buffer and copied out once, so a bundle costs about twice its largest node, not twice the whole bundle (Data/data.unity3d of a large
+    Unity game is gigabytes: building every node at once ended the converter on a 4 GB iPad)"""
+    if d[:8] != UNITYFS: raise ValueError('not UnityFS')
+    _, _, csz, usz, flags, p = _bundle_header(d)
+    if flags & 0x80: info_raw = d[len(d) - csz:]
+    else: info_raw = d[p:p + csz]; p += csz
+    info = _decomp(bytes(info_raw), usz, flags & 0x3f)
+    q = 16; nb = struct.unpack_from('>i', info, q)[0]; q += 4
+    blocks = []
+    for _ in range(nb):
+        u, c, f = struct.unpack_from('>IIH', info, q); q += 10; blocks.append((u, c, f))
+    nn = struct.unpack_from('>i', info, q)[0]; q += 4
+    nodes = []
+    for _ in range(nn):
+        off, sz, f = struct.unpack_from('>qqI', info, q); q += 20
+        name, q = _cstr(info, q); nodes.append((off, sz, name))
+    if flags & 0x200: p = (p + 15) & ~15   # BlockInfoNeedPaddingAtStart
+    data = _Blocks(d, p, blocks)
+    for off, sz, name in nodes:
+        if not serialized_only: yield name, data.read(off, sz); continue
+        if sz < 48 or not 0 <= off <= data.end - 48: continue
+        h = data.read(off, 48)   # the header decides; the rest is read on from it (an LZMA stream only goes forward)
+        if _serialized_head(h, sz): yield name, h + data.read(off + 48, sz - 48)
+
+''')
+edit('dm/gfx/tools/unityfs.py', '''def is_serialized(d):
+    """does it look like a serialized file (big-endian header: format 17..22; from 22 the sizes follow +0x14)"""
+    if len(d) < 48: return False
+    ver = struct.unpack_from('>I', d, 8)[0]
+    if not 17 <= ver <= 22 or d[16] not in (0, 1): return False
+    if ver >= 22: msz, fsz, doff = struct.unpack_from('>Iqq', d, 20)
+    else: msz, fsz, _, doff = struct.unpack_from('>IIII', d, 0)
+    return fsz == len(d) and 0 < msz < fsz and doff <= fsz
+
+''',
+     '''def is_serialized(d):
+    """does it look like a serialized file (big-endian header: format 17..22; from 22 the sizes follow +0x14)"""
+    return _serialized_head(d[:48], len(d))
+
+''')
+
 print('local patches applied')

@@ -121,6 +121,23 @@ def handler_for(argv0):
     return TOOLS.get(n)
 
 
+SCRIPT_HOOKS = {}     # a script's file name → hook(its globals), run just before its "if __name__ == '__main__':" block (nxios.splitmem for shader_split.py)
+
+
+def _hooked(src, script):
+    """the script's code with a call of its hook before its last top-level "if __name__ == '__main__':" block, at that block's line (other lines keep their numbers);
+    None when it has no such block"""
+    import ast
+    tree = ast.parse(src, script)
+    at = [i for i, n in enumerate(tree.body) if isinstance(n, ast.If) and isinstance(n.test, ast.Compare) and isinstance(n.test.left, ast.Name) and n.test.left.id == '__name__'
+          and len(n.test.comparators) == 1 and isinstance(n.test.comparators[0], ast.Constant) and n.test.comparators[0].value == '__main__']
+    if not at: return None
+    call = ast.parse('__nxios_hook__(globals())').body[0]
+    for n in ast.walk(call): n.lineno = n.end_lineno = tree.body[at[-1]].lineno; n.col_offset, n.end_col_offset = 0, 0
+    tree.body.insert(at[-1], call)
+    return compile(tree, script, 'exec')
+
+
 def run_python(proc):
     """python3 [options] script.py args | -c code args | -m module args, in this thread"""
     a, i = proc.argv[1:], 0
@@ -138,8 +155,13 @@ def run_python(proc):
         proc.argv = [script] + a[i + 1:]
         d = os.path.dirname(script)
         if d not in sys.path: sys.path.insert(0, d)   # never taken out again: another script may be running from it
-        with open(script, 'rb') as f: code = compile(f.read(), script, 'exec')
-        exec(code, {'__name__': '__main__', '__file__': script, '__cached__': None, '__package__': None, '__spec__': None, '__builtins__': builtins})
+        with open(script, 'rb') as f: src = f.read()
+        g = {'__name__': '__main__', '__file__': script, '__cached__': None, '__package__': None, '__spec__': None, '__builtins__': builtins}
+        code, hook = None, SCRIPT_HOOKS.get(os.path.basename(script))
+        if hook:
+            code = _hooked(src, script); g['__nxios_hook__'] = hook
+            if code is None: print(f'nxios: {os.path.basename(script)} has no main block for its hook: run as it is', file=sys.stderr, flush=True)
+        exec(code or compile(src, script, 'exec'), g)
     return 0
 
 

@@ -6,7 +6,7 @@
 #   - 登录：在「网盘」文件夹里把 登录码.txt 改名成 App 云盘页「网页登录码」显示的码（例如 ABCD-2345.txt），
 #     或者放一个 网盘账号.txt（两行：账号=…  密码=…）。登录状态由 iOS 保存（和浏览器的 cookie 一样），过期了再给一次
 # 网络：iPhone 上的 Python 没有 ssl 模块，HTTPS 走系统的 NSURLConnection（ctypes 调 Objective-C）；别的平台（测试）走 urllib
-import json, os, re, shutil, sys, time
+import hashlib, json, os, re, shutil, sys, time
 
 BASE = os.environ.get('NXIOS_PAN_BASE', 'https://api-r905qr.mina.center')
 HOME = '网盘'                    # 转换器文件夹里的入口文件夹
@@ -887,7 +887,7 @@ class Vfs:
         with self.dlock:
             fd = self.cfd.get(rel)
             if fd is None:
-                p = os.path.join(self.cache_dir, re.sub(r'[^A-Za-z0-9._-]', '_', rel) + '.bin')
+                p = os.path.join(self.cache_dir, re.sub(r'[^A-Za-z0-9._-]', '_', rel)[-80:] + '-' + hashlib.sha1(rel.encode('utf-8')).hexdigest()[:12] + '.bin')   # 名字里的中文都变成 _ 以后，[DLC]炎.nsp 和 [DLC]雷.nsp 会是同一个文件：加上原名的哈希
                 fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600); self.cfd[rel] = fd
             return fd
 
@@ -1097,6 +1097,86 @@ def pad_package(p):
     with open(p, 'r+b') as o: o.truncate(v)
     say(f'  {name}：末尾缺的只是解包用不到的部分（证书等），补齐 {v - size} 字节后重读')
     return True
+
+
+def xci_check(p):
+    """nx_extract 说 XCI 的分区校验不对（ResultFsSha256PartitionHashVerificationFailed）时调用：自己把卡头、根分区表和每个分区里每一项开头的 SHA-256 核对一遍，
+    只读文件表和每项开头的几百字节（边读边转的文件直接从网盘读这几段，不经过转换时的缓存，读到的再和缓存里的比一比）。
+    在日志里写清楚是文件比内容表说的短（上传 / 下载没完整）、从哪里开始的内容不对，还是这里核对都对（那就是转换器读错了）；返回一句给失败原因用的说明"""
+    import hashlib, struct
+    name = os.path.basename(p)
+    vfs = VFS if VFS is not None and not VFS.closed and name in VFS.files else None
+    try:
+        if vfs:
+            src = vfs.files[name]; size = src[1]; url = vfs._url(name, src[0])
+            def rd(off, n):
+                n = max(0, min(n, size - off))
+                if n <= 0: return b''
+                for attempt in range(4):
+                    st, body = http().request('GET', url, {'Range': f'bytes={off}-{off + n - 1}'}, None, 60.0)
+                    if st == 206 and len(body) == n: return bytes(body)
+                    time.sleep(0.5 * 2 ** attempt)
+                raise PanError(f'网盘读取出错（HTTP {st}）')
+        else:
+            size = os.path.getsize(p); fo = open(p, 'rb')
+            def rd(off, n): fo.seek(off); return fo.read(max(0, n))
+        base = next((b for b in (0, 0x1000) if rd(b + 0x100, 4) == b'HEAD'), None)
+        if base is None: return f'{name} 不是 XCI（0x100 处没有 HEAD）'
+        card = rd(base, 0x200)
+        want = base + (struct.unpack_from('<I', card, 0x118)[0] + 1) * 0x200   # 卡头的 ValidDataEndAddress：修剪过的 XCI 正好这么大，没修剪的更大
+        root_at, root_sz = struct.unpack_from('<QQ', card, 0x130)
+        def table(at):
+            head = rd(at, 0x10)
+            if len(head) < 0x10 or head[:4] != b'HFS0': return None, None
+            n, sb = struct.unpack_from('<II', head, 4)
+            if not 0 < n <= 4096 or sb > 1 << 20: return None, None
+            hdr = rd(at, 0x10 + n * 0x40 + sb); start = at + 0x10 + n * 0x40 + sb; out = []
+            for k in range(n):
+                off, sz, no, hts, hto = struct.unpack_from('<QQIIQ', hdr, 0x10 + k * 0x40)
+                nm = hdr[0x10 + n * 0x40 + no:].split(b'\0', 1)[0].decode('utf-8', 'replace')
+                out.append((nm, start + off, sz, start + off + hto, hts, hdr[0x10 + k * 0x40 + 0x20:0x10 + k * 0x40 + 0x40]))
+            return hdr, out
+        rh, root = table(base + root_at)
+        if not root: return f'{name}：根分区表读不出来（{base + root_at:#x} 处没有 HFS0）'
+        notes, bad, good, end, last_good = [], [], 0, 0, 0
+        if hashlib.sha256(rh[:root_sz] if root_sz <= len(rh) else rd(base + root_at, root_sz)).digest() != card[0x140:0x160]: notes.append('根分区表的校验不对')
+        parts = []
+        for nm, at, sz, ht, hts, h in root:
+            end = max(end, at + sz)
+            ok = hashlib.sha256(rd(ht, hts)).digest() == h
+            if not ok: bad.append((f'{nm} 分区表', ht))
+            else: good += 1; last_good = max(last_good, ht)
+            parts.append((nm, at))
+        for pn, at in parts:
+            _, ents = table(at)
+            for nm, eat, sz, ht, hts, h in ents or []:
+                end = max(end, eat + sz)
+                if ht + hts > size: bad.append((f'{pn}/{nm}', ht)); continue
+                if hashlib.sha256(rd(ht, hts)).digest() == h: good += 1; last_good = max(last_good, ht)
+                else: bad.append((f'{pn}/{nm}', ht))
+        gb = lambda x: f'{x / 1e9:.2f} GB'
+        if size < end: notes.append(f'文件比它的内容表说的短了 {end - size} 字节（内容到 {end} 字节，文件只有 {size} 字节；卡头说 {want} 字节）：上传或下载没完整')
+        elif size < want: notes.append(f'文件比卡头说的短了 {want - size} 字节（卡头说 {want} 字节，文件 {size} 字节）：可能中间少了一段')
+        if bad:
+            first = min(o for _, o in bad)
+            notes.append(f'{len(bad)} 处校验不对、{good} 处对；不对的从 {gb(first)} 处开始：' + '、'.join(f'{n}（{gb(o)}）' for n, o in sorted(bad, key=lambda x: x[1])[:6])
+                         + ('…' if len(bad) > 6 else '') + (f'；{gb(first)} 之前的都对' if last_good < first else ''))
+        if vfs and bad:   # 直接从网盘读的和转换时（经过缓存）读的比一比：不一样就是转换器读错了
+            n0, o0 = sorted(bad, key=lambda x: x[1])[0]
+            try:
+                mine = vfs._read(name, src, o0, 0x200)
+                if mine != rd(o0, 0x200): notes.append(f'[RED] {n0} 开头：直接从网盘读的和转换时读到的不一样，是转换器读网盘出了错，不是文件的问题')
+                else: notes.append('直接从网盘读和转换时读到的一样：网盘里的这个文件本身就是这样')
+            except Exception as e: notes.append(f'没能再从缓存读一遍（{e}）')
+        if not notes: notes.append('这里核对卡头、分区表和每一项开头的校验都对：nx_extract 读到的和文件里的不一样（转换器的问题）')
+        say(f'  {name}：核对了一遍 XCI（{"边读边转，网盘里" if vfs else "本机文件"} {size} 字节）：' + '；'.join(notes))
+        bad_file = bool(bad) or size < max(end, want) or '根分区表的校验不对' in notes
+        return (f'{name} 坏了：' if bad_file else f'{name}：') + '；'.join(notes)
+    except Exception as e:
+        say(f'  {name}：核对 XCI 时出错（{type(e).__name__}: {e}）')
+        return ''
+    finally:
+        if not vfs and 'fo' in locals(): fo.close()
 
 
 class Stream:

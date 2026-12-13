@@ -179,5 +179,66 @@ def ask(off, n):
 r1, d1 = ask(cut - 100, 5000); r2, d2 = ask(len(whole) - 10, 100)
 c.close(); v.close()
 check('the streaming server answers past the real end with zeros, up to the table size', r1 == 1056 + 100 and d1 == whole[cut - 100:cut] + b'\0' * 1056 and r2 == 10 and d2 == b'\0' * 10, (r1, r2))
+
+# ---- an XCI whose partition hashes fail (Doraemon Story of Seasons' base: "ResultFsSha256PartitionHashVerificationFailed (2002-4643)"): checked here, the damage located ----
+import hashlib
+def hfs(files):   # [(name, data)] → (HFS0 header, whole HFS0); each entry hashes its first 0x200 bytes
+    names = b''.join(n.encode() + b'\0' for n, _ in files); names += b'\0' * (-len(names) % 16); rows, off, no = b'', 0, 0
+    for n, d in files:
+        k = min(0x200, len(d)); rows += struct.pack('<QQIIQ', off, len(d), no, k, 0) + hashlib.sha256(d[:k]).digest(); off += len(d); no += len(n.encode()) + 1
+    head = b'HFS0' + struct.pack('<III', len(files), len(names), 0) + rows + names
+    return head, head + b''.join(d for _, d in files)
+def mkxci():
+    rnd = __import__('random').Random(5)
+    ncas = [(f'{i:032x}.nca', bytes(rnd.getrandbits(8) for _ in range(0x3000 + i * 0x800))) for i in range(5)]
+    _, sec = hfs(ncas); _, upd = hfs([('u.nca', bytes(range(256)) * 8)])
+    rh, root = hfs([('update', upd), ('secure', sec)])
+    body = bytes(0x200) + root; body += b'\xff' * (-len(body) % 0x200)
+    card = bytearray(body[:0x200]); card[0x100:0x104] = b'HEAD'; card[0x118:0x11c] = (len(body) // 0x200 - 1).to_bytes(4, 'little')
+    card[0x130:0x138] = (0x200).to_bytes(8, 'little'); card[0x138:0x140] = len(rh).to_bytes(8, 'little'); card[0x140:0x160] = hashlib.sha256(rh).digest()
+    whole = bytes(card) + body[0x200:]
+    at3 = whole.index(ncas[3][1][:64])   # where the fourth NCA starts
+    return whole, at3
+X, at3 = mkxci()
+L = tempfile.mkdtemp(prefix='pan-xci-'); said = []
+real_say = pan.say; pan.say = lambda m: said.append(m)
+try:
+    def run(data, name='[本体v1.0][0100F5E0177AC000][13.0.0][中文][KR].xci'):
+        q = os.path.join(L, name); open(q, 'wb').write(data); said.clear(); return pan.xci_check(q), ' '.join(said)
+    v0, l0 = run(X)
+    check('XCI check: a good file is said to be good (then the converter read it wrong)', '坏了' not in v0 and '都对' in l0, l0[-120:])
+    bad = bytearray(X); bad[at3 + 5] ^= 1; v1, l1 = run(bytes(bad))
+    check('XCI check: a damaged entry is named, with where the damage starts', '坏了' in v1 and '1 处校验不对' in v1 and '00000000000000000000000000000003.nca' in v1 and '短了' not in v1, v1)
+    cut = X[:at3 - 100] + X[at3 - 94:]; v2, l2 = run(cut)   # 6 bytes lost before the fourth NCA, as an upload that drops bytes
+    check('XCI check: bytes lost in the middle: short by 6 bytes, everything after is wrong', '卡头说的短了 6 字节' in v2 and '2 处校验不对' in v2 and '之前的都对' in v2, v2)
+    # streamed from the cloud: the check reads the cloud directly and compares with what the conversion read through its cache
+    class H:
+        def __init__(self, blob): self.blob = blob
+        def request(self, m, url, h, b, t): a, z = map(int, h['Range'][6:].split('-')); return 206, self.blob[a:z + 1]
+    real_http = pan.http
+    def streamed(cloud, cached):
+        name = 'd.xci'; open(os.path.join(L, name), 'wb').truncate(len(cloud))
+        pan.VFS = pan.Vfs(None); pan.VFS.add(name, 'f1', len(cloud)); pan.VFS._url = lambda rel, api, stale=None: 'https://cos/x'
+        pan.VFS._read = lambda rel, src, off, n: cached[off:off + n]; pan.http = lambda: H(cloud)
+        try: said.clear(); return pan.xci_check(os.path.join(L, name)), ' '.join(said)
+        finally: pan.VFS.close(); pan.VFS = None; pan.http = real_http
+    v3, l3 = streamed(bytes(bad), bytes(bad))
+    check('XCI check, streamed: damaged in the cloud and read the same way: the cloud file itself', '坏了' in v3 and '网盘里的这个文件本身就是这样' in l3, l3[-160:])
+    v4, l4 = streamed(bytes(bad), X)
+    check('XCI check, streamed: the conversion read something else than the cloud has: the converter is named', '转换器读网盘出了错' in l4, l4[-160:])
+finally: pan.say = real_say; shutil.rmtree(L, ignore_errors=True)
+from nxios import why
+log = '\n'.join(['[RED] 游戏文件读不出来，找不到本体：x.xci 坏了：1 处校验不对、6 处对', json.dumps({'ev': 'say', 'msg': '[RED] no base game NSP found in /x (title ID 0100F5E0177AC000)'})])
+t, d = why.explain(log, 1)
+check('the failure reason: the base is there but unreadable, not missing', t == '游戏文件读不出来' and '不是缺本体' in d, d)
+check('the failure reason: a folder with no base at all still says so', why.explain('[RED] 这个游戏文件夹里没有「本体」\n[RED] no base game NSP found in /x', 1)[0] == why.BASE)
+# two cloud files whose names differ only in Chinese characters keep separate cache files
+C = tempfile.mkdtemp(prefix='pan-cache-')
+try:
+    v = pan.Vfs(C); v.add('[DLC]炎.nsp', 'a', 10); v.add('[DLC]雷.nsp', 'b', 10)
+    v._disk_put('[DLC]炎.nsp', 0, b'A' * 10); v._disk_put('[DLC]雷.nsp', 0, b'B' * 10)
+    got = v._disk_get('[DLC]炎.nsp', v.files['[DLC]炎.nsp'], 0); v.close()
+    check('cache: [DLC]炎.nsp and [DLC]雷.nsp do not share a cache file', got == b'A' * 10 and len(os.listdir(C)) == 2, (got, os.listdir(C)))
+finally: shutil.rmtree(C, ignore_errors=True)
 print(f'{len(fails)} failed: {fails}' if fails else 'all passed')
 sys.exit(1 if fails else 0)

@@ -6,7 +6,9 @@ import json, re
 BASE = '缺游戏本体'
 
 # (日志里找的, 短原因, 详细说明)：详细说明里的 {0} {1} 是匹配到的内容
+UNREAD = (r'游戏文件读不出来，找不到本体：(.*)', '游戏文件读不出来', '{0}。读不出来的文件要换一份好的：重新上传或重新下载它；有 NSP 版的本体也可以换成 NSP')
 RULES = [
+    UNREAD,
     (r'没有「本体」|no base game NSP found', BASE,
      '这个文件夹里只有更新或 DLC，没有游戏本体（上面列出了每个文件是什么）。把本体放进同一个文件夹；网盘里的游戏放进同一个网盘文件夹，再点一次「网盘」刷新'),
     (r'no NSP for update (\S+) \(the game profile needs these versions: ([^)]*)\)', '缺某个版本的更新',
@@ -48,7 +50,7 @@ def _lines(text):
     return out
 
 
-STRONG = 7   # 前 7 条说得很具体，在整段日志里找也不会认错；后面的只在红字里找（「网盘」「压缩包」这些字普通的行里也有）
+STRONG = 8   # 前 8 条说得很具体，在整段日志里找也不会认错；后面的只在红字里找（「网盘」「压缩包」这些字普通的行里也有）
 
 
 def _match(lines, rules=RULES):
@@ -66,6 +68,7 @@ def explain(text, rc):
     tb = [ln for ln in lines if re.match(r'(Traceback|\w+(Error|Exception)\b.*:)', ln)]
     last = red[-1] if red else ''
     got = (_match([last]) if last else None) or _match(red) or _match(lines, RULES[:STRONG])
+    if got and got[0] == BASE: got = _match(red, [UNREAD]) or got   # 引擎最后说 no base game，但本体其实在，只是读不出来
     if not got and (rc == 99 or tb):
         got = ('转换器自己出错了', f'程序出错（{(tb or red or ["?"])[-1]}），不是你的游戏文件的问题：把这份日志发给我')
     if not got:

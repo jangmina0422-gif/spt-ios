@@ -163,7 +163,7 @@ def _explain_missing_base(b):
     """引擎只说 no base game NSP found：把文件夹里每个游戏文件到底是什么（本体 / 更新 / DLC、游戏 ID、版本）用中文说出来"""
     scan = b.scan_nsps
     def scan_nsps(nsp_dir, contents_of, want=None):
-        seen = {}
+        seen, checked = {}, {}
         def co(paths):
             r = contents_of(paths)
             short = [q for q, m in r.items() if isinstance(m, str) and 'lies outside the package payload' in m]
@@ -172,16 +172,26 @@ def _explain_missing_base(b):
                 print(f'{len(short)} 个游戏文件比文件表说的短：', flush=True)
                 again = [q for q in short if pan.pad_package(str(q))]
                 if again: r.update(contents_of(again))
+            hashed = [q for q, m in r.items() if isinstance(m, str) and 'HashVerificationFailed' in m and str(q).lower().endswith(('.xci', '.xcz'))]
+            if hashed:   # 哆啦A梦牧场物语的本体 XCI：分区校验不对。自己核对一遍，说清楚是文件坏了（哪里）还是读错了
+                from nxios import pan
+                print(f'{len(hashed)} 个 XCI 的分区校验不对：', flush=True)
+                for q in hashed: checked[q] = pan.xci_check(str(q))
             seen.update(r); return r
         try: return scan(nsp_dir, co, want)
         except b.BuildError as e:
             if 'no base game' in str(e):
-                print('[RED] 这个游戏文件夹里没有「本体」（游戏 ID 结尾是 000 的那个文件），只有：', flush=True)
+                unread = {p: m for p, m in seen.items() if isinstance(m, str)}
+                if unread:   # 本体在，只是读不出来：不说「没有本体」
+                    print('[RED] 游戏文件读不出来，找不到本体：' + '；'.join(checked.get(p) or f'{Path(p).name}（{m}）' for p, m in unread.items()), flush=True)
+                    print('  文件夹里的游戏文件：', flush=True)
+                else: print('[RED] 这个游戏文件夹里没有「本体」（游戏 ID 结尾是 000 的那个文件），只有：', flush=True)
                 for p, m in seen.items():
                     if isinstance(m, str): what = f'读不出来（{m}）'
                     else: what = '、'.join(f'{KINDS.get(t, t)}（游戏 ID {i:016X}，版本 v{v}）' for t, i, v in m) or '不是本体、更新或 DLC'
                     print(f'  {Path(p).name}：{what}', flush=True)
-                print('  更新和 DLC 要和本体一起才能转：把本体放进同一个文件夹（网盘里放进同一个网盘文件夹，再对「网盘」点一次刷新）', flush=True)
+                if unread: print('  读不出来的文件要换一份好的：重新上传或重新下载它（上面写了哪里不对）；有 NSP 版的本体也可以换成 NSP', flush=True)
+                else: print('  更新和 DLC 要和本体一起才能转：把本体放进同一个文件夹（网盘里放进同一个网盘文件夹，再对「网盘」点一次刷新）', flush=True)
             raise
     b.scan_nsps = scan_nsps
 

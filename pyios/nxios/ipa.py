@@ -3,7 +3,7 @@
 #   build(nsp_dir, keys, out_ipa, language): the script's own steps; its build_ipa.sh (xcodegen + xcodebuild) is replaced by nxios.pack
 # rt: the runtime folder: s2/ (porter and nxnative), bin/ (placeholders), tmp/
 #   NXIOS_EXEC_<TOOL>=path (nx_extract, dmsh_xlate, spirv_cross): a test bed runs those executables instead of the dylibs' entry points
-import os, sys, time
+import os, re, sys, time
 from pathlib import Path
 from . import proc, tools
 
@@ -242,18 +242,54 @@ def _stale_profile(b):
 NAME_ORDER = ('zh-Hans', 'zh-Hant', 'en-US', 'ja')   # 同转换器给文件夹起名的顺序（app.NACP_ORDER）
 
 
+def nacp_names(nacp, path):
+    """{语言代码: 名字}，和引擎的 nacp.names 一样，只是名字里的全角空格（U+3000）、不换行空格这类空白不算「不能显示」：
+    引擎用 str.isprintable() 判断，Python 认为这些字符不可打印，于是整个名字作废。日文、中文的游戏名常带全角空格（ドラえもん　のび太の牧場物語）"""
+    out = {}
+    for (code, _), t in zip(nacp.LANGUAGES, _titles(path)):
+        if t: out[code] = t
+    return out
+
+
+def _titles(path):   # control.nacp 标题区每个语言的名字（空白统一成普通空格、去掉首尾）；读不出来的是 ''
+    import struct, zlib
+    try: b = Path(path).read_bytes()
+    except OSError: return []
+    t = b[:0x3000]
+    if len(b) >= 2:
+        try:
+            d = zlib.decompressobj(-15); z = d.decompress(b[2:2 + struct.unpack_from('<H', b)[0]], 0x6000 + 1)
+            if d.eof and len(z) == 0x6000: t = z
+        except zlib.error: pass
+    out = []
+    for i in range(len(t) // 0x300):
+        raw = t[i * 0x300:i * 0x300 + 0x200].split(b'\0', 1)[0]
+        try: n = raw.decode('utf-8')
+        except UnicodeDecodeError: out.append(''); continue
+        if not all(ch.isprintable() or ch.isspace() for ch in n): out.append(''); continue   # 控制字符之类：不是名字
+        out.append(re.sub(r'\s+', ' ', n).strip())
+    return out
+
+
 def _app_name(b):
     """桌面上的 App 名：引擎取 control.nacp 里第一个有名字的语言（美式英语排第一），亚洲版游戏（只有韩 / 繁 / 简）就成了韩文名。
-    没在设置里填名字时，按转换的语言、简体、繁体、英语、日语的顺序取"""
+    没在设置里填名字时，按转换的语言、简体、繁体、英语、日语的顺序取，再是别的有名字的语言（名字里的全角空格不算坏字）。
+    control.nacp 里一个名字都读不出来（或者没有这个文件）时，引擎会停下（no game name in the base extraction）：用游戏文件夹的名字（哆啦A梦 大雄的牧场物语）"""
     pick = b.extracted_app_name
     def extracted_app_name(requested, configured, game, base, profile_name=''):
         if not (requested or configured):
             nacp = getattr(b, 'nacp', None) or __import__('nacp')   # main imports it (global nacp) before naming the app
             for ctrl in (Path(game) / 'control.nacp', Path(base) / 'control.nacp'):
-                ns = nacp.names(ctrl)
-                for c in dict.fromkeys(x for x in (b._nxios_lang, b.LANG_NEAR.get(b._nxios_lang), *NAME_ORDER) if x):
+                ns = nacp_names(nacp, ctrl)
+                for c in dict.fromkeys(x for x in (b._nxios_lang, b.LANG_NEAR.get(b._nxios_lang), *NAME_ORDER, *ns) if x):
                     if ns.get(c): return ns[c]
-        return pick(requested, configured, game, base, profile_name)
+        got = pick(requested, configured, game, base, profile_name)
+        if got or requested or configured: return got
+        folder = re.sub(r'\s+', ' ', os.path.basename(os.path.normpath(getattr(b, '_nxios_nsp_dir', '') or ''))).strip()
+        if folder:
+            have = [p for p in (Path(game) / 'control.nacp', Path(base) / 'control.nacp') if p.is_file()]
+            print(f'control.nacp 里读不出游戏名（{"文件在，名字都是空的或读不出来" if have else "解出来的游戏里没有这个文件"}）：App 名用游戏文件夹的名字「{folder}」', flush=True)
+        return folder
     b.extracted_app_name = extracted_app_name
 
 
@@ -338,7 +374,7 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
     from nxios import nupmap
     nupmap.install(pack_nup)   # .nup read straight from the cloud: no mmap of the shell
     b._nxios_fallback = lang_fallback
-    b._nxios_lang = language
+    b._nxios_lang = language; b._nxios_nsp_dir = str(nsp_dir)
     b.TOOL_PATHS = [str(RT / 'bin')]
     if os.name == 'nt': b.can_clone = lambda d: False   # a Windows test bed: clonefile is Apple's (the iPhone has it)
     argv = [str(nsp_dir), '-k', str(keys), '-o', str(out_ipa), '--progress', 'json', '--no-heap-check', '--gpu', 'none', '--allow-other-metal', *extra]   # --gpu none: the pipeline archive needs metal-tt (a Mac tool)

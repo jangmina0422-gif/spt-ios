@@ -166,20 +166,11 @@ def _separate(nsp_dir, romfs, aoc):
 NACP_ORDER = (14, 13, 0, 2)   # the Windows tool's order for the folder name: Simplified Chinese, Traditional Chinese, American English, Japanese, then any
 
 
-def _nacp_name(path):
-    import struct, zlib
-    b = open(path, 'rb').read(); t = b[:0x3000]
-    try:
-        z = zlib.decompress(b[2:2 + struct.unpack_from('<H', b)[0]], -15)
-        if len(z) == 0x6000: t = z
-    except Exception: pass
-    names = []
-    for i in range(len(t) // 0x300):
-        n = t[i * 0x300:i * 0x300 + 0x200].split(b'\0', 1)[0]
-        try: names.append(n.decode('utf-8').strip())
-        except UnicodeDecodeError: names.append('')
+def _nacp_name(path):   # 名字里的全角空格（U+3000）不算坏字（nxios.ipa._titles）
+    from .ipa import _titles
+    names = _titles(path)
     for i in (*NACP_ORDER, *range(len(names))):
-        if i < len(names) and names[i] and names[i].isprintable(): return names[i]
+        if i < len(names) and names[i]: return names[i]
     return ''
 
 

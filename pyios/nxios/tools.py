@@ -3,7 +3,7 @@
 #     so every library file holds source; the host compiles it on the device (dm/gfx/nvn/mtl_srclib.m). The record and the versions say so, so no cache mixes them with real libraries.
 #   nx_extract, dmsh_xlate, spirv-cross: C entry points of the app's dylibs (configure()); on a test bed, real executables.
 #   dotnet build nx_extract: nothing to build (the tool is in nxtools.dylib): a placeholder file where the script looks for the executable.
-#   zstd: Python's compression.zstd. xattr -p: the attribute, by getxattr. clang / cc / gcc: no compiler on an iPhone, an error (rc 1) the caller reports.
+#   zstd: Python's compression.zstd. xattr -p: the attribute, by getxattr. cp [-c]: clonefile, else a copy. clang / cc / gcc: no compiler on an iPhone, an error (rc 1) the caller reports.
 #   which, sysctl, xcodebuild -version: what the scripts ask. sysctl says no Apple silicon Mac: the steps that boot the game in a Mac host are skipped or refused.
 import ctypes, os, re, shutil, subprocess, sys, tempfile, threading
 from .proc import tool, current, _which
@@ -153,6 +153,37 @@ def zstd(p):   # the zstd command, by Python's compression.zstd (shader_split.py
         if dst is None: _err(p, f'zstd: {f}: unknown suffix (.zst expected)'); return 1
         with open(dst, 'wb') as fh: fh.write(res)
     return 0
+
+
+@tool('cp')
+def cp(p):
+    """cp [-c] [-p] [-f] SRC... DST (pack_dump.clone: `cp -c` for an APFS clone, else the caller copies; Kirby and the Forgotten Land clones its 5.7 GB RomFS image to set its
+    60 fps scene mode in the copy). -c clones (clonefile: instant, no space on the same volume), falling back to a copy as the caller would; a folder (-R) is not needed"""
+    a = p.argv[1:]; flags = set()
+    while a and a[0].startswith('-') and len(a[0]) > 1 and a[0] != '--':
+        flags.update(a[0][1:]); a = a[1:]
+    if a[:1] == ['--']: a = a[1:]
+    if flags - set('cpfXv'): _err(p, f'nxios cp: options {"".join(sorted(flags - set("cpfXv")))} are not available on the iPhone'); return 1
+    if len(a) < 2: _err(p, 'usage: cp [-c] source target'); return 64
+    srcs, dst = a[:-1], a[-1]
+    if len(srcs) > 1 and not os.path.isdir(dst): _err(p, f'cp: {dst} is not a directory'); return 1
+    rc = 0
+    for src in srcs:
+        to = os.path.join(dst, os.path.basename(src.rstrip('/'))) if os.path.isdir(dst) else dst
+        if os.path.isdir(src): _err(p, f'cp: {src} is a directory (not copied).'); rc = 1; continue
+        try:
+            if 'c' in flags and _clone(src, to): continue
+            shutil.copy2(src, to) if 'p' in flags or 'c' in flags else shutil.copyfile(src, to)
+        except OSError as e: _err(p, f'cp: {to if os.path.exists(src) else src}: {e.strerror or e}'); rc = 1
+    return rc
+
+
+def _clone(src, dst):   # clonefile(2) (Darwin): True when dst is now a clone of src
+    try: f = ctypes.CDLL(None, use_errno=True).clonefile
+    except (OSError, AttributeError): return False   # not Darwin (a test bed)
+    f.restype, f.argtypes = ctypes.c_int, (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+    if os.path.lexists(dst) and not os.path.isdir(dst): os.unlink(dst)   # cp replaces the target; clonefile will not
+    return f(os.fsencode(src), os.fsencode(dst), 0) == 0
 
 
 @tool('xattr')

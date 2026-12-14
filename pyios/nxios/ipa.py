@@ -187,10 +187,18 @@ def _explain_missing_base(b):
                 again = [q for q in short if pan.pad_package(str(q))]
                 if again: r.update(contents_of(again))
             hashed = [q for q, m in r.items() if isinstance(m, str) and 'HashVerificationFailed' in m and str(q).lower().endswith(('.xci', '.xcz'))]
-            if hashed:   # 哆啦A梦牧场物语的本体 XCI：分区校验不对。自己核对一遍，说清楚是文件坏了（哪里）还是读错了
+            if hashed:   # 哆啦A梦牧场物语的本体 XCI：分区校验不对。被工具改过、只是校验值没更新的，重算校验值再读；改不了的自己核对一遍，说清楚是文件坏了（哪里）还是读错了
                 from nxios import pan
                 print(f'{len(hashed)} 个 XCI 的分区校验不对：', flush=True)
-                for q in hashed: checked[q] = pan.xci_check(str(q))
+                fixed = [q for q in hashed if pan.xci_fix(str(q))]
+                if fixed: r.update(contents_of(fixed))
+                for q in hashed:
+                    m = r.get(q)
+                    if q not in fixed: checked[q] = pan.xci_check(str(q))
+                    elif isinstance(m, str):
+                        checked[q] = f'{Path(q).name} 坏了：校验值按实际内容重算过，还是读不出来（{m}）：文件里的内容本身不对'
+                        print(f'  {checked[q]}', flush=True)
+                    else: print(f'  {Path(q).name}：重算校验值以后读出来了', flush=True)
             seen.update(r); return r
         try: return scan(nsp_dir, co, want)
         except b.BuildError as e:

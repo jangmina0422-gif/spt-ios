@@ -878,7 +878,7 @@ class Vfs:
 
     def __init__(self, cache_dir=None):
         import collections, concurrent.futures, socket, threading
-        self.files = {}; self.vsize = {}; self.cache = collections.OrderedDict(); self.inflight = {}
+        self.files = {}; self.vsize = {}; self.vpatch = {}; self.cache = collections.OrderedDict(); self.inflight = {}
         self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.urls = {}; self.got = {}; self.bar = Bar('云盘读取')
         self.cache_dir = cache_dir; self.disk = {}; self.cfd = {}; self.dlock = threading.Lock()   # 每块取到后写进本机缓存文件，再读同一段就读磁盘，不再重复从云盘取
         self.crc = {}; self.mfd = {}; self.kept = 0; self.seen = set()   # 每块的 CRC32（.map 里记的）；上次转换留下、这次接着用的字节数；这次读到过的块
@@ -1043,7 +1043,9 @@ class Vfs:
                 else:
                     off = int(parts[1]); n = max(0, min(int(parts[2]), self.MAXREQ, self.vsize.get(parts[0], src[1]) - off))
                     real = max(0, min(n, src[1] - off))   # 补齐的部分（_pfs_pad：缺的证书）读成 0
-                    try: data = (self._read(parts[0], src, off, real) if real else b'') + bytes(n - real); r = len(data)
+                    try:
+                        data = (self._read(parts[0], src, off, real) if real else b'') + bytes(n - real); r = len(data)
+                        if parts[0] in self.vpatch: data = self._patched(parts[0], off, data)
                     except Exception as e:
                         self.err = self.err or str(e); say(f'[RED] 从云盘读取失败（{parts[0]}）：{e}'); r = -5   # EIO
                 c.sendall(struct.pack('<q', r) + data)
@@ -1051,6 +1053,15 @@ class Vfs:
         finally:
             try: c.close()
             except OSError: pass
+
+    def _patched(self, rel, off, data):   # xci_fix 重算过的校验值：转换程序读到的那几段换成新的（缓存和网盘里的不变）
+        b = None
+        for o, v in self.vpatch[rel]:
+            lo, hi = max(o, off), min(o + len(v), off + len(data))
+            if lo < hi:
+                if b is None: b = bytearray(data)
+                b[lo - off:hi - off] = v[lo - o:hi - o]
+        return data if b is None else bytes(b)
 
     def _read(self, rel, src, off, n):
         out = bytearray()
@@ -1190,57 +1201,80 @@ def pad_package(p):
     return True
 
 
-def xci_check(p):
-    """nx_extract 说 XCI 的分区校验不对（ResultFsSha256PartitionHashVerificationFailed）时调用：自己把卡头、根分区表和每个分区里每一项开头的 SHA-256 核对一遍，
-    只读文件表和每项开头的几百字节（边读边转的文件直接从网盘读这几段，不经过转换时的缓存，读到的再和缓存里的比一比）。
-    在日志里写清楚是文件比内容表说的短（上传 / 下载没完整）、从哪里开始的内容不对，还是这里核对都对（那就是转换器读错了）；返回一句给失败原因用的说明"""
-    import hashlib, struct
+def _xci_reader(p, direct=True):
+    """读 XCI 的几段：(名字, vfs, 大小, rd(偏移, 长度), 关闭)。边读边转的文件 direct 时直接从网盘读（不经过转换时的缓存），否则和转换程序读到的一样（经过缓存）"""
     name = os.path.basename(p)
     vfs = VFS if VFS is not None and not VFS.closed and name in VFS.files else None
+    if vfs:
+        src = vfs.files[name]; size = src[1]
+        if not direct: return name, vfs, size, lambda off, n: vfs._read(name, src, off, max(0, min(n, size - off))) if off < size else b'', lambda: None
+        url = vfs._url(name, src[0])
+        def rd(off, n):
+            n = max(0, min(n, size - off))
+            if n <= 0: return b''
+            for attempt in range(4):
+                st, body = http().request('GET', url, {'Range': f'bytes={off}-{off + n - 1}'}, None, 60.0)
+                if st == 206 and len(body) == n: return bytes(body)
+                time.sleep(0.5 * 2 ** attempt)
+            raise PanError(f'网盘读取出错（HTTP {st}）')
+        return name, vfs, size, rd, lambda: None
+    size = os.path.getsize(p); fo = open(p, 'rb')
+    def rd(off, n): fo.seek(off); return fo.read(max(0, n))
+    return name, None, size, rd, fo.close
+
+
+def _hfs0(rd, at):
+    """XCI 里的一张 HFS0 文件表：(表头的字节, [(名字, 内容位置, 大小, 校验的那段的位置, 校验的那段多长, 记着的 SHA-256, 这个 SHA-256 在文件里的位置)])；不是 HFS0 时 (None, None)"""
+    import struct
+    head = rd(at, 0x10)
+    if len(head) < 0x10 or head[:4] != b'HFS0': return None, None
+    n, sb = struct.unpack_from('<II', head, 4)
+    if not 0 <= n <= 4096 or sb > 1 << 20: return None, None   # 0 项：卡带上空的 normal 分区
+    hdr = rd(at, 0x10 + n * 0x40 + sb); start = at + 0x10 + n * 0x40 + sb; out = []
+    if len(hdr) < 0x10 + n * 0x40 + sb: return None, None
+    for k in range(n):
+        e = 0x10 + k * 0x40
+        off, sz, no, hts, hto = struct.unpack_from('<QQIIQ', hdr, e)
+        nm = hdr[0x10 + n * 0x40 + no:].split(b'\0', 1)[0].decode('utf-8', 'replace')
+        out.append((nm, start + off, sz, start + off + hto, hts, bytes(hdr[e + 0x20:e + 0x40]), at + e + 0x20))
+    return hdr, out
+
+
+def _xci_head(rd):   # (卡头在哪：0 或 0x1000（带 key area 的）, 卡头 0x200 字节, 根分区表位置, 根分区表大小, 卡头说的文件大小)；不是 XCI 时 None
+    import struct
+    base = next((b for b in (0, 0x1000) if rd(b + 0x100, 4) == b'HEAD'), None)
+    if base is None: return None
+    card = rd(base, 0x200)
+    root_at, root_sz = struct.unpack_from('<QQ', card, 0x130)
+    want = base + (struct.unpack_from('<I', card, 0x118)[0] + 1) * 0x200   # 卡头的 ValidDataEndAddress：修剪过的 XCI 正好这么大，没修剪的更大
+    return base, card, base + root_at, root_sz, want
+
+
+def xci_check(p):
+    """nx_extract 说 XCI 的分区校验不对（ResultFsSha256PartitionHashVerificationFailed）、xci_fix 又改不了时调用：自己把卡头、根分区表和每个分区里每一项开头的 SHA-256 核对一遍，
+    只读文件表和每项开头的几百字节（边读边转的文件直接从网盘读这几段，不经过转换时的缓存，读到的再和缓存里的比一比）。
+    在日志里写清楚是文件比内容表说的短（上传 / 下载没完整）、从哪里开始的内容不对，还是这里核对都对（那就是转换器读错了）；返回一句给失败原因用的说明"""
+    import hashlib
+    close = None
     try:
-        if vfs:
-            src = vfs.files[name]; size = src[1]; url = vfs._url(name, src[0])
-            def rd(off, n):
-                n = max(0, min(n, size - off))
-                if n <= 0: return b''
-                for attempt in range(4):
-                    st, body = http().request('GET', url, {'Range': f'bytes={off}-{off + n - 1}'}, None, 60.0)
-                    if st == 206 and len(body) == n: return bytes(body)
-                    time.sleep(0.5 * 2 ** attempt)
-                raise PanError(f'网盘读取出错（HTTP {st}）')
-        else:
-            size = os.path.getsize(p); fo = open(p, 'rb')
-            def rd(off, n): fo.seek(off); return fo.read(max(0, n))
-        base = next((b for b in (0, 0x1000) if rd(b + 0x100, 4) == b'HEAD'), None)
-        if base is None: return f'{name} 不是 XCI（0x100 处没有 HEAD）'
-        card = rd(base, 0x200)
-        want = base + (struct.unpack_from('<I', card, 0x118)[0] + 1) * 0x200   # 卡头的 ValidDataEndAddress：修剪过的 XCI 正好这么大，没修剪的更大
-        root_at, root_sz = struct.unpack_from('<QQ', card, 0x130)
-        def table(at):
-            head = rd(at, 0x10)
-            if len(head) < 0x10 or head[:4] != b'HFS0': return None, None
-            n, sb = struct.unpack_from('<II', head, 4)
-            if not 0 < n <= 4096 or sb > 1 << 20: return None, None
-            hdr = rd(at, 0x10 + n * 0x40 + sb); start = at + 0x10 + n * 0x40 + sb; out = []
-            for k in range(n):
-                off, sz, no, hts, hto = struct.unpack_from('<QQIIQ', hdr, 0x10 + k * 0x40)
-                nm = hdr[0x10 + n * 0x40 + no:].split(b'\0', 1)[0].decode('utf-8', 'replace')
-                out.append((nm, start + off, sz, start + off + hto, hts, hdr[0x10 + k * 0x40 + 0x20:0x10 + k * 0x40 + 0x40]))
-            return hdr, out
-        rh, root = table(base + root_at)
-        if not root: return f'{name}：根分区表读不出来（{base + root_at:#x} 处没有 HFS0）'
+        name, vfs, size, rd, close = _xci_reader(p)
+        head = _xci_head(rd)
+        if head is None: return f'{name} 不是 XCI（0x100 处没有 HEAD）'
+        base, card, root_at, root_sz, want = head
+        rh, root = _hfs0(rd, root_at)
+        if not root: return f'{name}：根分区表读不出来（{root_at:#x} 处没有 HFS0）'
         notes, bad, good, end, last_good = [], [], 0, 0, 0
-        if hashlib.sha256(rh[:root_sz] if root_sz <= len(rh) else rd(base + root_at, root_sz)).digest() != card[0x140:0x160]: notes.append('根分区表的校验不对')
+        if hashlib.sha256(rh[:root_sz] if root_sz <= len(rh) else rd(root_at, root_sz)).digest() != card[0x140:0x160]: notes.append('根分区表的校验不对')
         parts = []
-        for nm, at, sz, ht, hts, h in root:
+        for nm, at, sz, ht, hts, h, _ in root:
             end = max(end, at + sz)
             ok = hashlib.sha256(rd(ht, hts)).digest() == h
             if not ok: bad.append((f'{nm} 分区表', ht))
             else: good += 1; last_good = max(last_good, ht)
-            parts.append((nm, at))
-        for pn, at in parts:
-            _, ents = table(at)
-            for nm, eat, sz, ht, hts, h in ents or []:
+            parts.append((nm, at, sz))
+        for pn, at, psz in parts:
+            _, ents = _hfs0(rd, at) if psz >= 0x10 else (None, [])   # 大小是 0 的分区（空的 normal）没有表
+            for nm, eat, sz, ht, hts, h, _ in ents or []:
                 end = max(end, eat + sz)
                 if ht + hts > size: bad.append((f'{pn}/{nm}', ht)); continue
                 if hashlib.sha256(rd(ht, hts)).digest() == h: good += 1; last_good = max(last_good, ht)
@@ -1255,7 +1289,7 @@ def xci_check(p):
         if vfs and bad:   # 直接从网盘读的和转换时（经过缓存）读的比一比：不一样就是转换器读错了
             n0, o0 = sorted(bad, key=lambda x: x[1])[0]
             try:
-                mine = vfs._read(name, src, o0, 0x200)
+                mine = vfs._read(name, vfs.files[name], o0, 0x200)
                 if mine != rd(o0, 0x200): notes.append(f'[RED] {n0} 开头：直接从网盘读的和转换时读到的不一样，是转换器读网盘出了错，不是文件的问题')
                 else: notes.append('直接从网盘读和转换时读到的一样：网盘里的这个文件本身就是这样')
             except Exception as e: notes.append(f'没能再从缓存读一遍（{e}）')
@@ -1264,10 +1298,68 @@ def xci_check(p):
         bad_file = bool(bad) or size < max(end, want) or '根分区表的校验不对' in notes
         return (f'{name} 坏了：' if bad_file else f'{name}：') + '；'.join(notes)
     except Exception as e:
-        say(f'  {name}：核对 XCI 时出错（{type(e).__name__}: {e}）')
+        say(f'  {os.path.basename(p)}：核对 XCI 时出错（{type(e).__name__}: {e}）')
         return ''
     finally:
-        if not vfs and 'fo' in locals(): fo.close()
+        if close: close()
+
+
+def xci_fix(p):
+    """nx_extract 说 XCI 的分区校验不对时先调用这个。工具改过的 XCI 会这样：哆啦A梦牧场物语的本体去掉了升级分区（比卡头说的小 368 MB），
+    根分区表只剩 secure，文件表里的 SHA-256 一处都没跟着更新，内容却都在、文件表前后一致。
+    这时按文件里实际的内容重算这些校验值：先算每个分区里每一项的，再算根分区表里每个分区的（它校验的是分区表头，里面有刚改的值），最后是卡头里根分区表的。
+    只改文件表里的校验值、不动内容：边读边转的文件在读取服务里替换那几段（网盘里的文件不变），本机文件直接改在文件里。
+    游戏内容引擎解包时还会逐块校验（NCA 里的哈希树），真坏了照样会报。改了返回 True（再读一次）；文件表本身对不上（有的项超出了文件、表读不出来）返回 False"""
+    import hashlib
+    close = None
+    try:
+        name, vfs, size, rd, close = _xci_reader(p, direct=False)   # 和转换程序读到的一样
+        head = _xci_head(rd)
+        if head is None: return False
+        base, card, root_at, root_sz, want = head
+        _, root = _hfs0(rd, root_at)
+        if not root or root_sz > 1 << 20: return False
+        LIMIT = 1 << 20   # 每项只校验开头一段（NCA 是 0x200 字节、分区表是表头）：大得离谱就不是正常的文件表
+        parts = []
+        for nm, at, sz, ht, hts, h, _ in root:
+            _, ents = _hfs0(rd, at) if sz >= 0x10 else (None, [])   # 大小是 0 的分区（空的 normal）没有表
+            if ents is None or hts > LIMIT or not at <= ht <= ht + hts <= at + sz <= size: return False
+            for x in ents:
+                if x[4] > LIMIT or not x[1] <= x[3] <= x[3] + x[4] <= x[1] + x[2] <= size: return False   # 有一项超出了文件：少了内容，不是只有校验值不对
+            parts.append(ents)
+        patch = {}   # 文件里的位置 → 新的 32 字节
+        def rdp(off, n):   # 读一段，叠上已经算好的新校验值
+            b = bytearray(rd(off, n))
+            for o, v in patch.items():
+                lo, hi = max(o, off), min(o + len(v), off + len(b))
+                if lo < hi: b[lo - off:hi - off] = v[lo - o:hi - o]
+            return bytes(b)
+        for ents in parts:
+            for nm, at, sz, ht, hts, h, h_at in ents:
+                d = hashlib.sha256(rd(ht, hts)).digest()
+                if d != h: patch[h_at] = d
+        n_items = len(patch)
+        for nm, at, sz, ht, hts, h, h_at in root:
+            d = hashlib.sha256(rdp(ht, hts)).digest()
+            if d != h: patch[h_at] = d
+        d = hashlib.sha256(rdp(root_at, root_sz)).digest()
+        if d != card[0x140:0x160]: patch[base + 0x140] = d
+        if not patch: return False   # 校验值都对：不是这个问题
+        if vfs: vfs.vpatch[name] = sorted(patch.items())
+        else:
+            with open(p, 'r+b') as o:
+                for off, v in sorted(patch.items()): o.seek(off); o.write(v)
+        names = [e[0] for e in root]
+        how = ([] if 'update' in names else ['没有升级分区']) + ([f'比卡头说的小 {(want - size) / 2**20:.0f} MB'] if size < want else []) + [f'根分区表里只有 {"、".join(names)}']
+        say(f'  {name}：文件表里有 {len(patch)} 处校验值和内容对不上（{n_items} 项游戏文件的开头、{len(patch) - n_items} 处分区表），但文件表前后一致、每一项都在文件里'
+            f'（{"，".join(how)}）：像是被工具改过（例如去掉了升级分区），校验值没跟着更新。按文件里实际的内容重算了这些校验值再读'
+            f'（只改校验值、不动内容；{"网盘里的文件不变" if vfs else "改在了这个文件里"}）；游戏内容解包时引擎还会逐块校验')
+        return True
+    except Exception as e:
+        say(f'  {os.path.basename(p)}：重算 XCI 校验值时出错（{type(e).__name__}: {e}）')
+        return False
+    finally:
+        if close: close()
 
 
 class Stream:

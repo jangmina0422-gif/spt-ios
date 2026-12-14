@@ -108,7 +108,8 @@ def setup(rt, dylibs=None, kit=None, nxcc=None):
     os.environ['DMSH_PROCS'] = '0'   # dmsh_build.py: finish shaders in threads of its own process (its forked workers and their store pipes need processes)
     os.environ.setdefault('J', str(min(max(os.cpu_count() or 6, 4), 12)))   # 着色器翻译的线程数：按 iPad 的核数（引擎默认写死 8）
     if mb := _split_mem_mb(): os.environ.setdefault('DM_SPLIT_MEM_MB', str(mb))   # 拆着色器时大文件同时读进内存的上限（nxios.splitmem）
-    from . import splitmem; proc.SCRIPT_HOOKS['shader_split.py'] = splitmem.install   # 拆着色器：大 Unity 包映射着读，大文件轮流读（不改 shader_split.py：它算在着色器链版本号里）
+    from . import memwatch, splitmem; proc.SCRIPT_HOOKS['shader_split.py'] = splitmem.install
+    memwatch.start()   # 内存快到 iOS 的上限时在日志里记一行（被杀掉时日志里什么都不会留下）   # 拆着色器：大 Unity 包映射着读，大文件轮流读（不改 shader_split.py：它算在着色器链版本号里）
     _fast_threads()   # 工作线程提到「用户发起」优先级，别被 iOS 丢到省电小核上（着色器翻译慢的主因）
     os.environ['DM_ALLOW_OTHER_METAL'] = '1'   # own_compilers.py --check-metal: the "compiler" keeps MSL source (nxios.tools xcrun)
     os.environ.setdefault('TMPDIR', str(RT / 'tmp')); (RT / 'tmp').mkdir(exist_ok=True)
@@ -145,9 +146,12 @@ def _bar_progress(b):
     import json, time
     orig = b.PROG._json
     last = [0.0]
+    from . import memwatch
     def _json(obj):
         orig(obj)
         try:
+            if obj.get('ev') in ('stage', 'progress') and obj.get('name'):
+                memwatch.STAGE = ' · '.join(STEP_NAMES.get(x, x) for x in (obj.get('name'), obj.get('step')) if x)
             if obj.get('ev') != 'progress': return
             done, total = obj.get('done'), obj.get('total')
             now = time.time()

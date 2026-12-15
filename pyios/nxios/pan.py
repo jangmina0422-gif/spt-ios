@@ -882,6 +882,7 @@ class Vfs:
         self.lock = threading.Lock(); self.closed = False; self.fetched = 0; self.err = None; self.last = 0.0; self.urls = {}; self.got = {}; self.bar = Bar('云盘读取')
         self.cache_dir = cache_dir; self.disk = {}; self.cfd = {}; self.dlock = threading.Lock()   # 每块取到后写进本机缓存文件，再读同一段就读磁盘，不再重复从云盘取
         self.crc = {}; self.mfd = {}; self.kept = 0; self.seen = set()   # 每块的 CRC32（.map 里记的）；上次转换留下、这次接着用的字节数；这次读到过的块
+        self.nodisk = False   # drop_disk 以后：本机缓存删了，不再读写（还要读的直接从云盘取）
         if cache_dir: os.makedirs(cache_dir, exist_ok=True)
         self.pool = concurrent.futures.ThreadPoolExecutor(self.AHEAD, thread_name_prefix='vfs-ahead')
         self.paused = 0.0; self.on_port = None   # 被 iOS 暂停的总秒数；换了端口时告诉 nxvfs（stream 设）
@@ -920,28 +921,30 @@ class Vfs:
             except ValueError: continue
             if 0 <= i < len(flags) and not flags[i]: flags[i] = 1; crc[i] = c; self.kept += min(self.B, size - i * self.B)
 
-    def _cache_fd(self, rel):
-        with self.dlock:
-            fd = self.cfd.get(rel)
-            if fd is None:
-                fd = os.open(self._cache_path(rel), os.O_RDWR | os.O_CREAT, 0o600); self.cfd[rel] = fd
-            return fd
+    def _cache_fd(self, rel):   # 拿着 dlock 调用：读写缓存文件都在锁里，drop_disk 关掉的 fd 号不会被别的文件拿去以后又被这里写
+        fd = self.cfd.get(rel)
+        if fd is None:
+            fd = os.open(self._cache_path(rel), os.O_RDWR | os.O_CREAT, 0o600); self.cfd[rel] = fd
+        return fd
 
     def _disk_get(self, rel, src, i):   # 这块在本机缓存文件里就读出来，否则 None
-        if not self.cache_dir or not self.disk.get(rel) or not self.disk[rel][i]: return None
+        if not self.cache_dir or self.nodisk or not self.disk.get(rel) or not self.disk[rel][i]: return None
         n = min(self.B, src[1] - i * self.B)
         try:
-            b = os.pread(self._cache_fd(rel), n, i * self.B)
+            with self.dlock:
+                if self.nodisk: return None
+                b = os.pread(self._cache_fd(rel), n, i * self.B)
             if len(b) == n and (i not in self.crc[rel] or zlib.crc32(b) == self.crc[rel][i]): return b
         except OSError: pass
         self.disk[rel][i] = 0; return None   # 缓存坏了（上次写到一半）：重新从云盘取
 
     def _disk_put(self, rel, i, body):
-        if not self.cache_dir: return
+        if not self.cache_dir or self.nodisk: return
         try:
-            os.pwrite(self._cache_fd(rel), body, i * self.B)
             c = zlib.crc32(body)
             with self.dlock:
+                if self.nodisk: return
+                os.pwrite(self._cache_fd(rel), body, i * self.B)
                 fd = self.mfd.get(rel)
                 if fd is None:
                     m = self._cache_path(rel) + '.map'
@@ -951,7 +954,27 @@ class Vfs:
             self.crc[rel][i] = c; self.disk[rel][i] = 1
         except OSError: pass
 
+    def drop_disk(self):
+        """游戏解包好了（ipa.py 在引擎解包完以后调用）：删掉这些文件的本机缓存，给后面的步骤腾空间。再转换这个游戏时引擎直接用解包好的
+        （空壳的修改时间每次一样：_shell_mtime），用不着缓存；以后还要读的零星几块直接从云盘取。返回删掉的缓存占的字节数"""
+        if not self.cache_dir or self.nodisk: return 0
+        with self.dlock:
+            self.nodisk = True
+            for fd in list(self.cfd.values()) + list(self.mfd.values()):
+                try: os.close(fd)
+                except OSError: pass
+            self.cfd.clear(); self.mfd.clear()
+        freed = 0
+        for rel in self.files:
+            for x in (self._cache_path(rel), self._cache_path(rel) + '.map'):
+                try: st = os.stat(x); os.remove(x); freed += st.st_blocks * 512
+                except OSError: pass
+        try: os.rmdir(self.cache_dir)   # 解压用的（CloudFile）缓存还在就留着这个文件夹
+        except OSError: pass
+        return freed
+
     def cached_bytes(self):   # 本机缓存里有多少（这次取的加上次留下的）
+        if self.nodisk: return 0
         return sum(min(self.B, self.files[r][1] - i * self.B) for r, fl in self.disk.items() for i, x in enumerate(fl) if x)
 
     def _count(self, rel, i, n):   # 进度：这次转换读到的块，从云盘取的和缓存里现成的都算
@@ -1099,7 +1122,7 @@ class Vfs:
     def _ahead(self, rel, src, j):
         import concurrent.futures
         key = (rel, j)
-        if self.cache_dir and self.disk.get(rel) and self.disk[rel][j]: return   # 已经在本机缓存文件里，不用预读
+        if self.cache_dir and not self.nodisk and self.disk.get(rel) and self.disk[rel][j]: return   # 已经在本机缓存文件里，不用预读
         with self.lock:
             if key in self.cache or key in self.inflight: return
             fut = concurrent.futures.Future(); self.inflight[key] = fut
@@ -1424,6 +1447,13 @@ def _pad_local(nsp_dir, mark):
         except OSError: pass
 
 
+def _shell_mtime(f):
+    """空壳的修改时间（纳秒），由网盘文件的编号和大小定下来，每次转换都一样。引擎按包的名字、大小、修改时间认「上次解包好的还能不能用」
+    （extraction_key）：以前每次转换重新建空壳，时间每次都变，上次解包好的就不认，又从头解包、再从云盘读一遍整个游戏。重新上传过的文件编号不同，时间也就不同"""
+    h = int(hashlib.sha1(f'{f["id"]}:{f["size"]}'.encode()).hexdigest()[:8], 16)
+    return (1_500_000_000 + h % 100_000_000) * 1_000_000_000
+
+
 def stream(nsp_dir, mark, bundle):
     """不下载：每个还没在本机的云盘文件放一个同样大小的空壳，转换程序读它时从云盘取。做不到时返回 None（改成先下载）"""
     lib = _nxvfs(bundle) if bundle and sys.platform == 'ios' else None
@@ -1440,6 +1470,7 @@ def stream(nsp_dir, mark, bundle):
                 try: os.remove(q)
                 except OSError: pass
             with open(p, 'wb') as o: o.truncate(pads.get(f['id'], f['size']))   # 稀疏文件：不占空间
+            t = _shell_mtime(f); os.utime(p, ns=(t, t))
             names.append(n); vfs.add(n, f['id'], f['size'])
             if f['id'] in pads: vfs.vsize[n] = pads[f['id']]
             with open(os.path.join(nsp_dir, SHELLS), 'w', encoding='utf-8') as o: json.dump(names, o, ensure_ascii=False)

@@ -332,6 +332,84 @@ def _no_seed(b):
     b._persist_build_seed = lambda *a, **k: None
 
 
+def _is_shell(p):   # 边读边转的空壳（nxios.pan.stream 放的，读它时从云盘取）
+    from nxios import nupmap
+    try: st = os.stat(p)
+    except (OSError, TypeError): return False
+    return (st.st_dev, st.st_ino) in nupmap.SHELLS
+
+
+NXSHA = 'extract.nxios'   # 解包好的文件夹里：解包它的 nx_extract 的源码 sha（_adopt 只认同一个 nx_extract 解的）
+
+
+def _adopt(b, dst, name, base, upd, app, repo):
+    """边读边转的游戏，上次已经解包好但引擎不认的（extract.key 里记着空壳的修改时间，以前每次转换都变：见 pan._shell_mtime）：
+    游戏包的内容编号（NCA 的哈希）、版本、是否放过损坏文件都和上次解包时一样（RomFS.img.id），镜像大小也对，解包程序也是同一个，
+    就把 extract.key（和网页的 html.key）改成这次的，引擎接着用，不再从头解包（几十分钟，还要再占一份游戏那么大的空间）"""
+    if not any(_is_shell(p) for p in (base, upd) if p): return
+    kf, idf, img = dst / 'extract.key', dst / 'RomFS.img.id', dst / 'RomFS.img'
+    if not (kf.is_file() and idf.is_file() and img.is_file() and (dst / 'ExeFS' / 'main').exists()): return
+    flags = b.extract_flags(app); key = b.extraction_key(repo, 'program', (base, upd), flags)
+    old, _, note = kf.read_text().partition('\n')
+    if old == key: return
+    sha = b.nx_extract_source_sha(repo)
+    if (dst / NXSHA).is_file() and (dst / NXSHA).read_text().strip() != sha: return   # 换了解包程序：照引擎的规矩重新解包
+    import json
+    have = json.loads(idf.read_text())
+    if have.pop('bytes', None) != img.stat().st_size: return
+    have.pop('sha256', None)
+    want = b.image_identity(app, name, base, upd)
+    if None in want['contents'] or have != json.loads(json.dumps(want)): return
+    kf.write_text(f'{key}\n{note.strip()}\n')
+    hk = dst / 'html.key'
+    if (dst / 'html').is_dir() and hk.is_file(): hk.write_text(f'{b.extraction_key(repo, "html pages", (base, upd), flags)}\n')
+    print(f'nxios: 上次从云盘解包好的 {name} 接着用（游戏包的内容和上次解包时一样），不用重新解包', flush=True)
+
+
+def _drop_cloud_cache():
+    from nxios import pan
+    v = pan.VFS
+    if v is None or v.closed: return
+    freed = v.drop_disk()
+    if not freed: return
+    try: st = os.statvfs(os.path.dirname(v.cache_dir)); free = f'，iPad 现在还有 {st.f_bavail * st.f_frsize / 2**30:.1f} GB'
+    except (OSError, TypeError): free = ''
+    print(f'边读边转：游戏解包好了，从云盘读到的 {freed / 2**30:.2f} GB 本机缓存删掉，给后面的步骤腾地方{free}'
+          f'（再转换这个游戏直接用解包好的文件，不用再从云盘读）', flush=True)
+
+
+def _cloud_extract(b):
+    """边读边转的游戏：上次解包好的接着用（_adopt）；解包都做完就删掉从云盘读到的本机缓存（pan.Vfs.drop_disk），腾出一份游戏那么大的空间
+    给着色器和打包 IPA（王国之泪：缓存 16.5 GB + 解包 15.9 GB 以后，打包前只剩不到 5 GB，引擎停下了）。
+    解包都做完：一个程序的游戏是 _run_build_pipeline 开始时（解包、网页、DLC 都在它前面）；几个程序的游戏（profile 的 programs）是
+    other_programs 做完别的程序以后（它们从同一个包解包，缓存留到那时）"""
+    import functools
+    real_extract, real_run, real_other = b.extract, b._run_build_pipeline, b.other_programs
+    @functools.wraps(real_extract)
+    def extract(nx, keys, ex, name, base, upd, logs, app, repo, marker=None):
+        dst = ex / name
+        try: _adopt(b, dst, name, base, upd, app, repo)
+        except Exception as e: print(f'nxios: 没能核对上次解包好的 {name}（{type(e).__name__}: {e}），照常解包', flush=True)
+        out = real_extract(nx, keys, ex, name, base, upd, logs, app, repo, marker)
+        try: (Path(out) / NXSHA).write_text(b.nx_extract_source_sha(repo) + '\n')
+        except Exception: pass
+        return out
+    @functools.wraps(real_run)   # call_pipeline 按函数签名传参数：wraps 让它看到原来的签名
+    def run(*a, **k):
+        g, args = k.get('g'), k.get('args')
+        try: multi = bool(g is not None and g.get('programs', '')) or getattr(args, 'in_programs', None) is not None
+        except Exception: multi = True
+        if not multi: _drop_cloud_cache()
+        return real_run(*a, **k)
+    @functools.wraps(real_other)
+    def other_programs(*a, **k):
+        r = real_other(*a, **k)
+        args = a[0] if a else k.get('args')
+        if getattr(args, 'in_programs', None) is None: _drop_cloud_cache()
+        return r
+    b.extract, b._run_build_pipeline, b.other_programs = extract, run, other_programs
+
+
 def _move_aside(root, builds):
     """profile → profile.旧-v0（已有就加编号）：引擎的规矩是不删用户的数据"""
     tag = '-'.join(str(x) for x in builds)[:60] or 'old'
@@ -369,6 +447,7 @@ def build(nsp_dir, keys, out_ipa, language=None, extra=(), lang_fallback=False):
         _app_name(b)
         _heap_guess(b)
         _no_seed(b)
+        _cloud_extract(b)
         _bar_progress(b)   # 把引擎的进度事件也画成一条会更新的进度条（转换器界面只显示步骤名，不显示 done/total）
     import pack_nup
     from nxios import nupmap

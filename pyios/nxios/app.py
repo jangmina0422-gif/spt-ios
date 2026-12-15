@@ -92,7 +92,8 @@ GAME_EXTS = ('.nsp', '.nsz', '.xci', '.xcz', '.nup')
 
 def _space(nsp_dir):
     """转换前的空间检查（同电脑版 BuildSpace）：至少要有游戏文件那么大的空间，.nsz / .xcz 解压时按 3.5 倍算；同一个文件只算一次
-    （电脑版 v1.5.4 的修复：一个 .nup 同时是本体、更新、DLC）；上次已经解包好的版本不用再占空间。只是提醒，不拦着"""
+    （电脑版 v1.5.4 的修复：一个 .nup 同时是本体、更新、DLC）；上次已经解包好的版本不用再占空间。边读边转的再加上还没读到本机的部分
+    （解包时两份都在），再加引擎留的 6 GB。只是提醒，不拦着"""
     import glob
     seen, need = set(), 0
     for n in os.listdir(nsp_dir):
@@ -112,6 +113,11 @@ def _space(nsp_dir):
                     try: done += os.path.getsize(os.path.join(r, f))
                     except OSError: pass
     need = max(need - done, 0)
+    from nxios import pan
+    v = pan.VFS
+    if need and v is not None and not v.closed and v.cache_dir:   # 边读边转：解包时从云盘读到的先存在本机（解包完删掉），那时要两份游戏的空间
+        need += max(sum(s for _, s in v.files.values()) - v.kept, 0)
+    if need: need += 6 << 30   # 引擎自己留的：着色器、打包 IPA（它在解包前要 游戏 + 6 GB）
     try: st = os.statvfs(nsp_dir); free = st.f_bavail * st.f_frsize
     except OSError: return
     gb = lambda x: f'{x / 2**30:.1f} GB'
